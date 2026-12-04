@@ -126,6 +126,7 @@ class Tools(unittest.TestCase):
                         "    ),\n"
                         "    re_path(r'^archive/(?P<year>[0-9]{4})/$', views.archive),\n"
                         "    path('pages/<path:url>', flat.flatpage),\n"
+                        "    re_path(r'^legacy/(\\d+)/((?:a|b)+)/$', views.archive),\n"
                         "]\n"
                         "urlpatterns += [path('', views.home)]\n")
         self.repo.write("web/polls/api_urls.py",
@@ -162,10 +163,11 @@ class Tools(unittest.TestCase):
         self.assertIn(["POST", "/polls/{pk}/vote/", "web/polls/views.py:10"], rows)
         self.assertIn(["ANY", "/polls/archive/{year}/", "web/polls/views.py:12"], rows)
         self.assertIn(["ANY", "/polls/pages/{url:path}", "web/polls/urls.py:13"], rows)  # a view outside the folder
+        self.assertIn(["ANY", "/polls/legacy/{}/{}/", "web/polls/views.py:12"], rows)   # groups without a name
         self.assertIn(["ANY", "/polls/", "web/polls/views.py:4"], rows)
         self.assertIn(["GET", "/api/v1/results/{pk}/", "web/polls/views.py:14"], rows)
         self.assertIn(["DELETE", "/api/v1/results/{pk}/", "web/polls/views.py:14"], rows)
-        self.assertEqual(len(rows), 9, rows)  # nothing without its include() prefix, nothing from test_urls.py
+        self.assertEqual(len(rows), 10, rows)  # nothing without its include() prefix, nothing from test_urls.py
 
     def test_routes_go_servers(self):
         self.repo.write(
@@ -608,6 +610,47 @@ class Abbrev(unittest.TestCase):
             r = tool("validate.py", self.m)
             self.assertNotEqual(r.returncode, 0, f"{bad!r} passed")
             self.assertIn("decisions", r.stdout)
+
+
+class AnyMethod(unittest.TestCase):
+    """validate.py and build.py: a route routes.py declares for ANY method (a Django view) is a valid reference, and
+    a caller's exact method reaches it."""
+
+    def setUp(self):
+        import shutil
+        self.tmp = tempfile.TemporaryDirectory()
+        self.m = os.path.join(self.tmp.name, "m")
+        src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "maps", "saleor")
+        shutil.copytree(src, self.m, ignore=shutil.ignore_patterns("dist", "topo-data.json"))
+        api = Path(self.m, "parts", "core-api.json")
+        d = json.loads(api.read_text())
+        d["nodes"].append({"id": "ep:api ANY /shop/{s}/", "parent": "core.api.endpoints", "name": "ANY /shop/{s}/",
+                           "kind": "endpoint", "summary": "A shop page.", "paths": ["saleor/saleor/urls.py:18"]})
+        api.write_text(json.dumps(d))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add_edges(self, *targets):
+        p = Path(self.m, "parts", "dash-shell.json")
+        d = json.loads(p.read_text())
+        d["edges"] += [{"from": "dash.sh.boot", "to": t, "kind": "http", "label": "calls the shop",
+                        "evidence": "saleor-dashboard/src/index.tsx:138"} for t in targets]
+        p.write_text(json.dumps(d))
+
+    def test_a_reference_to_an_any_route_is_valid(self):
+        self.add_edges("ep:api ANY /shop/{s}/")
+        r = tool("validate.py", self.m)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_route_served_for_any_method_matches_every_method(self):
+        self.add_edges("ep:api GET /shop/x/", "ep:api POST /shop/{id}")
+        r = tool("build.py", self.m, "--out", os.path.join(self.tmp.name, "index.html"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("/shop/", r.stdout)   # neither reference is listed as unresolved
+        edges = json.loads(Path(self.m, "topo-data.json").read_text())["edges"]
+        self.assertEqual(sum(1 for e in edges if e["from"] == "dash.sh.boot" and e["to"] == "ep:api ANY /shop/{s}/"), 1)
+        self.assertIn("'edge_ep-any': 2", r.stdout)
 
 
 class Features(unittest.TestCase):

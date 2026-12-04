@@ -112,12 +112,40 @@ def _call_name(node):
 
 
 def _django_route(route, regex):
-    """'<int:pk>/' -> '{pk}/', '<path:rest>' -> '{rest:path}', '^(?P<slug>[-\\w]+)/$' -> '{slug}/'."""
+    """'<int:pk>/' -> '{pk}/', '<path:rest>' -> '{rest:path}', '^(?P<slug>[-\\w]+)/$' -> '{slug}/', '^(\\d+)/$' -> '{}/'."""
     if not regex:
         return DJ_CONVERTER.sub(lambda m: "{%s%s}" % (m.group(2), ":path" if m.group(1) == "path" else ""), route)
     route = re.sub(r"^\^|(?:\$|\\Z)$", "", route)
     route = DJ_GROUP.sub(lambda m: "{%s}" % m.group(1), route)
-    return re.sub(r"\\([./-])", r"\1", route)
+    return re.sub(r"\\([./-])", r"\1", _unnamed_groups(route))
+
+
+def _unnamed_groups(route):
+    """'legacy/(\\d+)/' -> 'legacy/{}/': each capturing group without a name, nested ones included, is one placeholder."""
+    out, i = [], 0
+    while i < len(route):
+        c = route[i]
+        if c == "\\":
+            out.append(route[i:i + 2])
+            i += 2
+        elif c == "(" and not route.startswith("(?", i):
+            depth, j = 0, i
+            while j < len(route):
+                if route[j] == "\\":
+                    j += 1
+                elif route[j] == "(":
+                    depth += 1
+                elif route[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            out.append("{}")
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 class _Django:
