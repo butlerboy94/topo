@@ -17,9 +17,10 @@ Paths come out as declared, with the router prefix; tests and vendor/ folders ar
 result: a route registered dynamically will not appear.
 
 A Django route points at the def or class of its view, else at its path() line. Its parameters come
-out as {name} ({name:path} for a path converter), and its method comes from the class's get(),
-post() and other handlers or from require_GET, require_POST, require_http_methods([...]) or
-api_view([...]); a view that names none is served for ANY method.
+out as {name} ({name:path} for a path converter), and as {} for a regex group without a name or a
+segment that is still a pattern. Its method comes from the class's get(), post() and other handlers
+or from require_GET, require_POST, require_http_methods([...]) or api_view([...]); a view that names
+none is served for ANY method.
 """
 import argparse
 import ast
@@ -46,6 +47,8 @@ DJ_METHODS = ("get", "post", "put", "patch", "delete")
 DJ_DECORATORS = {"require_GET": ["GET"], "require_safe": ["GET"], "require_POST": ["POST"]}
 DJ_CONVERTER = re.compile(r"<(?:(\w+):)?(\w+)>")
 DJ_GROUP = re.compile(r"\(\?P<(\w+)>(?:[^()]|\([^()]*\))*\)")
+DJ_PLACEHOLDER = re.compile(r"\{\w*\}")
+DJ_REGEX_SYNTAX = re.compile(r"[][*+?|(){}]|\\[^./-]")   # left once groups are placeholders: still a pattern
 
 
 def is_test(path):
@@ -121,12 +124,40 @@ def _call_name(node):
 
 
 def _django_route(route, regex):
-    """'<int:pk>/' -> '{pk}/', '<path:rest>' -> '{rest:path}', '^(?P<slug>[-\\w]+)/$' -> '{slug}/', '^(\\d+)/$' -> '{}/'."""
+    """'<int:pk>/' -> '{pk}/', '<path:rest>' -> '{rest:path}', '^(?P<slug>[-\\w]+)/$' -> '{slug}/', '^(\\d+)/$' -> '{}/',
+    '^[a-z-]+/team/$' -> '{}/team/'."""
     if not regex:
         return DJ_CONVERTER.sub(lambda m: "{%s%s}" % (m.group(2), ":path" if m.group(1) == "path" else ""), route)
     route = re.sub(r"^\^|(?:\$|\\Z)$", "", route)
     route = DJ_GROUP.sub(lambda m: "{%s}" % m.group(1), route)
-    return re.sub(r"\\([./-])", r"\1", _unnamed_groups(route))
+    return re.sub(r"\\([./-])", r"\1", _regex_segments(_unnamed_groups(route)))
+
+
+def _regex_segments(route):
+    """'[a-z-]+/[\\w.-]+/team/' -> '{}/{}/team/': a segment that is still a pattern once its groups are
+    placeholders matches any one segment, so it becomes one. A / inside [...] doesn't end a segment."""
+    segments, cur, i = [], [], 0
+    while i < len(route):
+        c = route[i]
+        if c == "\\":
+            cur.append(route[i:i + 2])
+            i += 2
+        elif c == "[":
+            j = i + 2 if route.startswith("[^", i) else i + 1
+            if route[j:j + 1] == "]":   # a ] first in a class is literal
+                j += 1
+            while j < len(route) and route[j] != "]":
+                j += 2 if route[j] == "\\" else 1
+            cur.append(route[i:j + 1])
+            i = j + 1
+        elif c == "/":
+            segments.append("".join(cur))
+            cur, i = [], i + 1
+        else:
+            cur.append(c)
+            i += 1
+    segments.append("".join(cur))
+    return "/".join("{}" if DJ_REGEX_SYNTAX.search(DJ_PLACEHOLDER.sub("", s)) else s for s in segments)
 
 
 def _unnamed_groups(route):

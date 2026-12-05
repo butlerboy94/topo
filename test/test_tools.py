@@ -129,6 +129,7 @@ class Tools(unittest.TestCase):
                         "    re_path(r'^archive/(?P<year>[0-9]{4})/$', views.archive),\n"
                         "    path('pages/<path:url>', flat.flatpage),\n"
                         "    re_path(r'^legacy/(\\d+)/((?:a|b)+)/$', views.archive),\n"
+                        "    re_path(r'^[a-z-]+/[\\w.-]+/team/$', views.archive),\n"
                         "]\n"
                         "urlpatterns += [path('', views.home)]\n")
         self.repo.write("web/polls/api_urls.py",
@@ -158,7 +159,7 @@ class Tools(unittest.TestCase):
         out = os.path.join(self.t, "django-routes.json")
         r = tool("routes.py", self.repo.root, "web", "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
-        rows = json.loads(Path(out).read_text())
+        rows = json.loads(Path(out).read_text(encoding="utf-8"))
         self.assertIn(["ANY", "/", "web/polls/views.py:4"], rows)
         self.assertIn(["GET", "/polls/{pk}/", "web/polls/views.py:7"], rows)
         self.assertIn(["POST", "/polls/{pk}/", "web/polls/views.py:7"], rows)
@@ -166,10 +167,11 @@ class Tools(unittest.TestCase):
         self.assertIn(["ANY", "/polls/archive/{year}/", "web/polls/views.py:12"], rows)
         self.assertIn(["ANY", "/polls/pages/{url:path}", "web/polls/urls.py:13"], rows)  # a view outside the folder
         self.assertIn(["ANY", "/polls/legacy/{}/{}/", "web/polls/views.py:12"], rows)   # groups without a name
+        self.assertIn(["ANY", "/polls/{}/{}/team/", "web/polls/views.py:12"], rows)   # a pattern without groups
         self.assertIn(["ANY", "/polls/", "web/polls/views.py:4"], rows)
         self.assertIn(["GET", "/api/v1/results/{pk}/", "web/polls/views.py:14"], rows)
         self.assertIn(["DELETE", "/api/v1/results/{pk}/", "web/polls/views.py:14"], rows)
-        self.assertEqual(len(rows), 10, rows)  # nothing without its include() prefix, nothing from test_urls.py
+        self.assertEqual(len(rows), 11, rows)  # nothing without its include() prefix, nothing from test_urls.py
 
     def test_routes_go_servers(self):
         self.repo.write(
@@ -1061,20 +1063,20 @@ class AnyMethod(unittest.TestCase):
         src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "maps", "saleor")
         shutil.copytree(src, self.m, ignore=shutil.ignore_patterns("dist", "topo-data.json"))
         api = Path(self.m, "parts", "core-api.json")
-        d = json.loads(api.read_text())
+        d = json.loads(api.read_text(encoding="utf-8"))
         d["nodes"].append({"id": "ep:api ANY /shop/{s}/", "parent": "core.api.endpoints", "name": "ANY /shop/{s}/",
                            "kind": "endpoint", "summary": "A shop page.", "paths": ["saleor/saleor/urls.py:18"]})
-        api.write_text(json.dumps(d))
+        api.write_text(json.dumps(d), encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def add_edges(self, *targets):
         p = Path(self.m, "parts", "dash-shell.json")
-        d = json.loads(p.read_text())
+        d = json.loads(p.read_text(encoding="utf-8"))
         d["edges"] += [{"from": "dash.sh.boot", "to": t, "kind": "http", "label": "calls the shop",
                         "evidence": "saleor-dashboard/src/index.tsx:138"} for t in targets]
-        p.write_text(json.dumps(d))
+        p.write_text(json.dumps(d), encoding="utf-8")
 
     def test_a_reference_to_an_any_route_is_valid(self):
         self.add_edges("ep:api ANY /shop/{s}/")
@@ -1086,7 +1088,7 @@ class AnyMethod(unittest.TestCase):
         r = tool("build.py", self.m, "--out", os.path.join(self.tmp.name, "index.html"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("/shop/", r.stdout)   # neither reference is listed as unresolved
-        edges = json.loads(Path(self.m, "topo-data.json").read_text())["edges"]
+        edges = json.loads(Path(self.m, "topo-data.json").read_text(encoding="utf-8"))["edges"]
         self.assertEqual(sum(1 for e in edges if e["from"] == "dash.sh.boot" and e["to"] == "ep:api ANY /shop/{s}/"), 1)
         self.assertIn("'edge_ep-any': 2", r.stdout)
 
