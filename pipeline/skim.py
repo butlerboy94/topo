@@ -156,6 +156,7 @@ def script_signature(text, start):
 def script_module(path, files):
     """(doc, [(name, kind, summary, signature, line)], [(line, imported file)]) for a TypeScript or
     JavaScript file; imports only to files in `files`."""
+    files = {os.path.normpath(f): f for f in files}   # normpath gives backslashes on Windows: compare like with like
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     symbols = []
@@ -175,7 +176,7 @@ def script_module(path, files):
         base = os.path.normpath(os.path.join(os.path.dirname(path), spec))
         stem = re.sub(r"\.[cm]?jsx?$", "", base)   # TypeScript's ESM imports name the .js it compiles to
         cands = [base] + [stem + e for e in SCRIPT_EXTS] + [os.path.join(base, "index" + e) for e in SCRIPT_EXTS]
-        hit = next((c for c in cands if c in files), None)
+        hit = next((files[c] for c in map(os.path.normpath, cands) if c in files), None)
         if hit and hit != path:
             line = text.count("\n", 0, m.start(next(g for g in ("a", "b", "c") if m.group(g)))) + 1
             imports.append((line, hit))
@@ -237,7 +238,7 @@ def skim(root, dirs, *, prefix, parent, id_prefix, repo_key=None, extras=()):
     for top in dirs:
         paths = code_files(root, top)
         for path in paths:
-            rel = os.path.relpath(path, root)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
             base = os.path.basename(rel)
             if path.endswith(SCRIPT_EXTS):
                 doc, symbols, imports = script_module(path, set(paths))
@@ -323,12 +324,12 @@ def skim(root, dirs, *, prefix, parent, id_prefix, repo_key=None, extras=()):
             continue
         gid = f"{id_prefix}." + re.sub(r"[^a-z0-9]+", "-", gname.lower()).strip("-")
         gnode = {"id": gid, "parent": parent, "name": gname[:48], "kind": "group",
-                 "summary": f"{len(files)} {gname.lower()}.", "paths": [prefix + os.path.dirname(os.path.relpath(files[0], root)) + "/"]}
+                 "summary": f"{len(files)} {gname.lower()}.", "paths": [prefix + os.path.dirname(os.path.relpath(files[0], root)).replace(os.sep, "/") + "/"]}
         if repo_key:
             gnode["repo_key"] = repo_key
         nodes.append(gnode)
         for f in files:
-            rel = os.path.relpath(f, root)
+            rel = os.path.relpath(f, root).replace(os.sep, "/")
             with open(f, encoding="utf-8", errors="replace") as fh:
                 text = fh.read(4000)
             m = re.search(r"^(?:description|summary):\s*[\"']?(.+?)[\"']?\s*$", text, re.M)
