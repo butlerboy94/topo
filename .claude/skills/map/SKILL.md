@@ -73,12 +73,16 @@ the Topo repository or the mapped ones.
    under `ext` sub-groups (data, providers, hosting, people). In `topo.config.json`, add `owners`, a list
    of `["<path prefix>", "<group id>"]` pairs with specific prefixes first; an `endpoint_fallback` entry
    for every service with routes, `{"<service>": ["<box id>", ...]}` (leave it `{}` when there are none);
-   and `area_names`, `{"<area>": "<display name>"}`. Mechanical parts (a generated client, a manifest of
+   `area_names`, `{"<area>": "<display name>"}`; and `vendored`, a list of path prefixes of third-party
+   code in folders of the project's own naming (a library copied into `lib/` or `Assets/Addons/`), so
+   the depth check and the briefs leave it out. Mechanical parts (a generated client, a manifest of
    plugins) can come from a short script instead of an agent.
 4. **Size the work.** `ORIENT.md` gives the depth and suggests how many mapping agents it needs: at
    standard, about one per 100 to 300 boxes; at deep, one per area of about 100 public definitions; an
-   overview needs fewer. Use that many areas, not more: each area adds to what the depth check asks of
-   the whole map, and to the cost. A small repository is one area and one agent. Before launching more
+   overview needs fewer. The depth check holds the map to the floors of that many areas: splitting it
+   into more, smaller areas makes it finish sooner (a map takes as long as its largest area), not deeper,
+   but every area is one more agent running at once and one more boundary to check after merging. Keep
+   the areas about the same size. A small repository is one area and one agent. Before launching more
    than four agents, tell
    the user the plan (areas, agent count, about 15 to 35 minutes while they run in parallel) and wait for
    a yes, since each agent uses a full context of work.
@@ -96,9 +100,10 @@ the Topo repository or the mapped ones.
    With several repositories, `"app"` is the repository's folder in the checkout (its `prefix`, such as
    `"api/"`) and every `own` path starts with it. Set each `budget` to at least the area's public
    definitions plus its modules and groups. Run `python3 -I <topo>/pipeline/brief.py <map>/areas.json`.
-   Fix every OWNED TWICE; give real code an owner. If it says MORE AREAS THAN SUGGESTED, merge areas,
-   or tell the user why the extra areas are worth their cost before you launch them. Each brief lists the public definitions its agent has
-   to box when the map can hold them all.
+   Fix every OWNED TWICE; give real code an owner. Split every LARGE AREA (its tests, examples or docs
+   by folder): the map waits for it. If it says MORE AREAS THAN SUGGESTED, tell the user the plan before
+   you launch them. Each brief lists the public definitions its agent has to box when the map can hold
+   them all.
 6. **Map in parallel.** One agent per area, all started at once (in Claude Code, Agent calls in one
    message; in Codex, its sub-agents), each told only to read its brief and follow it. The briefs give
    the schema and the validator as real paths. Keep agents off the browser and out of the repositories.
@@ -106,6 +111,10 @@ the Topo repository or the mapped ones.
    In Claude Code, launch mapping agents with `model: "sonnet"` unless the user asks for another model:
    in testing it mapped as deep as a larger model at lower cost, and the depth check in the next step sends an agent
    back when it falls short. Verifying findings (step 9) stays on your own model.
+   If an agent stops before it finishes (a usage limit, a lost connection), resume that agent once it
+   can go on (in Claude Code, SendMessage to its agent id) rather than start a new one: a new agent
+   reads its whole area again, which is most of what a map costs. `finish.py --merge` names every area
+   with no slice, a cut-off one or an empty one.
 7. **Merge and check.** `python3 -I <topo>/pipeline/finish.py <map> --merge` copies the slices into
    `<map>/parts/` and runs every check in one step: it validates the slices together against the
    checkout, lists references with no exact box, builds the page, checks cited lines against their

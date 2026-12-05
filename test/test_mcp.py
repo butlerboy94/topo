@@ -5,9 +5,11 @@ usage (from the repository root): python3 -I -m unittest discover -s test -p 'te
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pipeline", "mcp_server.py")
@@ -20,9 +22,9 @@ def session(calls, maps, cwd=None):
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}]
     msgs += [{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": n, "arguments": a}}
              for i, (n, a) in enumerate(calls, 2)]
-    env = dict(os.environ, TOPO_MAPS=maps, HOME=maps)   # no ~/topo-maps of the machine running the tests
+    env = dict(os.environ, TOPO_MAPS=maps, HOME=maps, USERPROFILE=maps)   # no ~/topo-maps of the machine running the tests
     r = subprocess.run([sys.executable, "-I", SERVER], input="".join(json.dumps(m) + "\n" for m in msgs),
-                       capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
+                       capture_output=True, text=True, env=env, cwd=cwd, timeout=60, encoding="utf-8")
     replies = {x["id"]: x for x in map(json.loads, r.stdout.splitlines())}
     return replies
 
@@ -44,11 +46,11 @@ class Server(unittest.TestCase):
         os.makedirs(os.path.join(m, "parts"))
         Path(m, "topo.config.json").write_text(json.dumps({
             "title": "Shop", "regions": [{"id": "app:shop", "rect": [0, 0, 100, 100]}],
-            "repos": [{"key": "app:shop", "name": "Shop", "commit": "a" * 40, "url": "https://github.com/acme/shop"}]}))
-        Path(m, "clones.json").write_text(json.dumps({"app:shop": self.clone}))
+            "repos": [{"key": "app:shop", "name": "Shop", "commit": "a" * 40, "url": "https://github.com/acme/shop"}]}), encoding="utf-8")
+        Path(m, "clones.json").write_text(json.dumps({"app:shop": self.clone}), encoding="utf-8")
         Path(m, "skeleton.json").write_text(json.dumps({"nodes": [
             {"id": "app:shop", "name": "Shop", "kind": "app", "summary": "The shop."},
-            {"id": "shop.orders", "parent": "app:shop", "name": "Orders", "kind": "group", "summary": "Orders."}]}))
+            {"id": "shop.orders", "parent": "app:shop", "name": "Orders", "kind": "group", "summary": "Orders."}]}), encoding="utf-8")
         Path(m, "parts", "core.json").write_text(json.dumps({"area": "core", "nodes": [
             {"id": "f:src/orders.py", "parent": "shop.orders", "name": "Order views", "kind": "module",
              "summary": "Lists and places orders.", "paths": ["src/orders.py"]},
@@ -62,7 +64,7 @@ class Server(unittest.TestCase):
                        "label": "charges the card", "evidence": "src/orders.py:22"}],
             "flows": [{"id": "flow.core.buy", "name": "A shopper buys", "summary": "From order to charge.",
                        "steps": [{"node": "f:src/orders.py#place_order", "text": "The order is placed."},
-                                 {"node": "f:src/pay.py#charge", "text": "The card is charged."}]}]}))
+                                 {"node": "f:src/pay.py#charge", "text": "The card is charged."}]}]}), encoding="utf-8")
         self.maps = os.path.join(t, "maps")
 
     def tearDown(self):
@@ -120,10 +122,10 @@ class Server(unittest.TestCase):
         other = os.path.join(self.maps, "other")
         os.makedirs(os.path.join(other, "parts"))
         for f in ("topo.config.json", "skeleton.json"):
-            Path(other, f).write_text(Path(self.map, f).read_text())
+            Path(other, f).write_text(Path(self.map, f).read_text(encoding="utf-8"), encoding="utf-8")
         Path(other, "parts", "x.json").write_text(json.dumps({"area": "x", "nodes": [
             {"id": "f:src/x.py", "parent": "shop.orders", "name": "X", "kind": "module", "summary": "X.",
-             "paths": ["src/x.py"]}], "edges": []}))
+             "paths": ["src/x.py"]}], "edges": []}), encoding="utf-8")
         r = session([("topo_box", {"id": "f:src/pay.py#charge"}), ("topo_flow", {})], self.maps)
         box, err = answer(r[2])
         self.assertEqual(box["map"], "shop")              # the only map with that box
@@ -133,6 +135,57 @@ class Server(unittest.TestCase):
         r = session([("topo_flow", {})], self.maps, cwd=self.clone)
         flows, err = answer(r[2])
         self.assertEqual(flows["map"], "shop")            # the map whose clone the client works in
+
+    def test_the_map_from_the_clients_workspace_roots(self):
+        # two maps, and a client (Codex, say) that starts the server outside both clones but shares its roots
+        other = os.path.join(self.maps, "other")
+        os.makedirs(os.path.join(other, "parts"))
+        for f in ("topo.config.json", "skeleton.json"):
+            Path(other, f).write_text(Path(self.map, f).read_text(encoding="utf-8"), encoding="utf-8")
+        Path(other, "clones.json").write_text(json.dumps({"app:shop": os.path.join(self.t, "elsewhere")}), encoding="utf-8")
+        Path(other, "parts", "x.json").write_text(Path(self.map, "parts", "core.json").read_text(encoding="utf-8"), encoding="utf-8")
+        env = dict(os.environ, TOPO_MAPS=self.maps, HOME=self.maps, USERPROFILE=self.maps)
+        p = subprocess.Popen([sys.executable, "-I", SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, env=env, cwd=self.t, encoding="utf-8")
+        lines = queue.Queue()
+        threading.Thread(target=lambda: [lines.put(x) for x in p.stdout], daemon=True).start()
+
+        def send(msg, reply=True):
+            p.stdin.write(json.dumps(msg) + "\n")
+            p.stdin.flush()
+            if not reply:
+                return None
+            try:
+                return json.loads(lines.get(timeout=30))
+            except queue.Empty:
+                self.fail(f"the server didn't answer {msg.get('method') or 'our answer'} in 30 seconds")
+
+        try:
+            send({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "capabilities": {"roots": {"listChanged": True}}}})
+            ask = send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            self.assertEqual(ask["method"], "roots/list")
+            root = Path(self.clone, "src", "my orders")   # a folder inside the shop clone, with a space in its URI
+            root.mkdir()
+            self.assertIsNone(send({"jsonrpc": "2.0", "id": ask["id"],
+                                    "result": {"roots": [{"uri": "https://example.com/not-a-folder"},
+                                                         {"uri": root.as_uri(), "name": "shop"}]}}, reply=False))
+            flows, err = answer(send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "topo_flow", "arguments": {}}}))
+            self.assertFalse(err, flows)
+            self.assertEqual(flows["map"], "shop")
+            # the roots change to a folder no map's clone holds: back to today's rules, which can't choose
+            ask = send({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"})
+            self.assertEqual((ask["method"], ask["id"]), ("roots/list", "topo-roots-2"))
+            send({"jsonrpc": "2.0", "id": ask["id"], "result": {"roots": [{"uri": Path(self.t).as_uri()}]}}, reply=False)
+            msg, err = answer(send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                    "params": {"name": "topo_flow", "arguments": {}}}))
+            self.assertTrue(err)
+            self.assertIn("several maps", msg)
+        finally:
+            p.stdin.close()
+            p.wait(timeout=30)
+            p.stdout.close()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,10 @@ example), and in each folder of $TOPO_MAPS (a list separated like PATH, of maps 
 A map without topo-data.json, or with one older than its sources, is built first (build.py, with the
 page written to a temporary file, so its dist/ is left as it is).
 
+When the agent names no map and there are several, the server picks the one whose clone holds one of
+the client's workspace roots (asked for with roots/list when the client offers them, and again when
+they change), else the one whose clone holds the folder the client started it in.
+
 Every answer gives the commit the map was read at. A box describes the code at that commit, so the
 answers say so when a clone on this machine has moved on since, and agents read the cited lines before
 relying on a box.
@@ -23,6 +27,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOPO = os.path.dirname(HERE)
@@ -71,7 +77,7 @@ class Map:
         if stale(folder) and glob.glob(os.path.join(folder, "parts", "*.json")):
             with tempfile.TemporaryDirectory() as t:
                 r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "build.py"), folder,
-                                    "--out", os.path.join(t, "index.html")], capture_output=True, text=True)
+                                    "--out", os.path.join(t, "index.html")], capture_output=True, text=True, encoding="utf-8")
             if r.returncode:
                 raise ToolError(f"map {self.name} doesn't build: {(r.stderr or r.stdout).strip()[-400:]}")
         data_path = os.path.join(folder, "topo-data.json")
@@ -92,7 +98,7 @@ class Map:
             self.out.setdefault(e["from"], []).append(e)
             self.into.setdefault(e["to"], []).append(e)
         try:
-            with open(os.path.join(folder, "clones.json")) as f:
+            with open(os.path.join(folder, "clones.json"), encoding="utf-8") as f:
                 self.clones = {k: os.path.expanduser(v) for k, v in json.load(f).items()}
         except (OSError, ValueError):
             self.clones = {}
@@ -136,7 +142,7 @@ class Map:
             if clone and r.get("commit") and os.path.isdir(clone):
                 try:
                     n = subprocess.run(["git", "-C", clone, "rev-list", "--count", f"{r['commit']}..HEAD"],
-                                       capture_output=True, text=True, timeout=10)
+                                       capture_output=True, text=True, timeout=10, encoding="utf-8")
                     if n.returncode == 0:
                         item["clone_commits_since"] = int(n.stdout.strip())
                 except (OSError, subprocess.TimeoutExpired, ValueError):
@@ -175,25 +181,50 @@ class ToolError(Exception):
 
 
 CACHE = {}
+# The client's workspace roots, when it offers them: None until it answers roots/list. Codex starts
+# plugin servers in the plugin's own folder, so there its roots are the only sign of the project.
+CLIENT = {"roots": None, "offers_roots": False, "asked": 0}
+OUTGOING = []   # requests to the client, written after the reply to the message being handled
+
+
+def root_paths(roots):
+    """Local folders from roots/list's answer: file: URIs only."""
+    out = []
+    for r in roots or []:
+        uri = urllib.parse.urlparse(r.get("uri") or "") if isinstance(r, dict) else None
+        if uri and uri.scheme == "file":
+            out.append(urllib.request.url2pathname(uri.path))   # it decodes %20 and the like
+    return out
+
+
+def ask_roots():
+    if CLIENT["offers_roots"]:
+        CLIENT["asked"] += 1
+        OUTGOING.append({"jsonrpc": "2.0", "id": f"topo-roots-{CLIENT['asked']}", "method": "roots/list"})
 
 
 def here_map(folders):
-    """The map whose clone holds the folder the client started this server in, if one does."""
-    cwd = os.path.realpath(os.getcwd()) + os.sep
+    """The map whose clone holds one of the client's workspace roots, else the folder the client started
+    this server in, if one does."""
+    clones = {}
     for f in folders:
         try:
-            with open(os.path.join(f, "clones.json")) as fh:
-                clones = [os.path.realpath(os.path.expanduser(v)) + os.sep for v in json.load(fh).values()]
+            with open(os.path.join(f, "clones.json"), encoding="utf-8") as fh:
+                clones[f] = [os.path.realpath(os.path.expanduser(v)) + os.sep for v in json.load(fh).values()]
         except (OSError, ValueError):
             continue
-        if any(cwd.startswith(c) for c in clones):
-            return f
+    for place in root_paths(CLIENT["roots"]) + [os.getcwd()]:
+        place = os.path.realpath(os.path.expanduser(place)) + os.sep
+        for f, cs in clones.items():
+            if any(place.startswith(c) for c in cs):
+                return f
     return None
 
 
 def load(name=None, box=None):
     """The map called name (its folder's name, or a path to it). With no name: the map holding the box
-    asked about when only one does, else the map whose clone the client works in, else the only map."""
+    asked about when only one does, else the map whose clone holds a workspace root of the client's or
+    the folder it started the server in, else the only map."""
     folders = map_folders()
     if not name and len(folders) > 1:
         if box:
@@ -237,7 +268,7 @@ def tool_maps(args):
     out = []
     for f in map_folders():
         try:
-            with open(os.path.join(f, "topo.config.json")) as fh:
+            with open(os.path.join(f, "topo.config.json"), encoding="utf-8") as fh:
                 cfg = json.load(fh)
         except (OSError, ValueError):
             continue
@@ -246,7 +277,7 @@ def tool_maps(args):
                                  | {"mapped_at": (r.get("commit") or "")[:12] or None} for r in cfg.get("repos", [])],
                 "page": os.path.join(f, "dist", "index.html")}
         try:
-            with open(os.path.join(f, "clones.json")) as fh:
+            with open(os.path.join(f, "clones.json"), encoding="utf-8") as fh:
                 item["clones"] = sorted(os.path.expanduser(v) for v in json.load(fh).values())
         except (OSError, ValueError):
             pass
@@ -329,7 +360,7 @@ def tool_owner(args):
             for r in m.repos:
                 clone = m.clones.get(r.get("key"))
                 if clone and (real + os.sep).startswith(os.path.realpath(clone) + os.sep):
-                    candidates.append((m, (r.get("prefix") or "") + os.path.relpath(real, os.path.realpath(clone))))
+                    candidates.append((m, (r.get("prefix") or "") + os.path.relpath(real, os.path.realpath(clone)).replace(os.sep, "/")))
         else:
             rel = raw.lstrip("./")
             candidates.append((m, rel))
@@ -487,10 +518,18 @@ TOOLS = [
 
 def handle(msg):
     method, mid = msg.get("method"), msg.get("id")
+    if method is None:   # the client's answer to a request of ours: only roots/list asks
+        if mid == f"topo-roots-{CLIENT['asked']}":
+            CLIENT["roots"] = (msg.get("result") or {}).get("roots") or [] if "result" in msg else []
+        return None
+    if method in ("notifications/initialized", "notifications/roots/list_changed"):
+        ask_roots()
     if mid is None:
         return None   # a notification
     if method == "initialize":
-        version = (msg.get("params") or {}).get("protocolVersion") or "2025-06-18"
+        params = msg.get("params") or {}
+        CLIENT["offers_roots"] = "roots" in (params.get("capabilities") or {})
+        version = params.get("protocolVersion") or "2025-06-18"
         result = {"protocolVersion": version, "capabilities": {"tools": {}},
                   "serverInfo": {"name": "topo", "version": VERSION}, "instructions": INSTRUCTIONS}
     elif method == "ping":
@@ -527,9 +566,10 @@ def main():
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         else:
             reply = [r for r in map(handle, msg) if r] if isinstance(msg, list) else handle(msg)
-        if reply:
-            sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+        for out in ([reply] if reply else []) + OUTGOING:
+            sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        OUTGOING.clear()
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":

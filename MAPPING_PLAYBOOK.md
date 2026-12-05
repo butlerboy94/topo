@@ -59,7 +59,10 @@ rectangle and hue per region (world units; the example uses a 2600 × 1420 world
 applications side by side and outside services along the bottom),
 the `owners` list (path prefix → group, used when a reference has no exact node; first match wins,
 so put specific prefixes before general ones), `endpoint_fallback` (the endpoint service names
-agents may use), `prefix_fallback` for other id families, and a short provenance line per app.
+agents may use), `prefix_fallback` for other id families, `vendored` (path prefixes of third-party code
+the built-in rules miss, such as a library copied into `lib/` or `Assets/Addons/`: the depth check and
+the briefs leave them out, and the check says how many definitions it left out), and a short provenance
+line per app.
 Each `repos` entry has a `url`, the repository's web address, for links into the code at its `commit`.
 GitHub, GitLab and Bitbucket shape those links differently: `init.py` sets `host` (`gitlab` or
 `bitbucket`; GitHub needs none) from the remote, and a GitLab server under another name needs `"host":
@@ -93,6 +96,10 @@ paths, parents, prefixes, budget, must-cover, flows), checks that no file is own
 nobody owns. The template it fills in is below. Agents read `pipeline/SCHEMA.md` and the skeleton first, write
 their slice where their brief says (the areas file's slices folder), and run the validator against
 the checkout until it prints OK. The merge step copies the slices into the map's `parts/`.
+
+An agent that stops before it finishes (a usage limit, a lost connection) is resumed, not replaced: in
+Claude Code, SendMessage to its agent id once it can go on. It keeps what it has read; a new agent
+would read its whole area again, which is most of what a map costs.
 
 ```text
 You are mapping one slice of a codebase for an interactive, zoomable architecture map.
@@ -140,6 +147,8 @@ against the checkout, `refs.py`, `build.py` (merge and page), `symcheck.py` (cit
 symbols, 98% or more), `depthcheck.py` (the public classes, functions, types and methods have boxes, each area has enough
 symbol boxes, every symbol box cites its line and has a connection, and there are enough code excerpts) and `analyze.py`. Each tool also runs on its own. A slice already in `parts/` is
 kept as it is, since this step edits those copies; run `finish.py` again after each round of edits.
+`--merge` also names every area of `areas.json` with no slice, a slice that isn't valid JSON (left out)
+or one with no boxes, and the run fails until its agent is resumed and finishes.
 
 `build.py` prints how references resolved. Exact matches should dominate; read the fallbacks
 (a symbol resolved to its file is fine, an endpoint resolved to an unrelated node is not).

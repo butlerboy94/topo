@@ -15,9 +15,11 @@ The areas file (keep it in the private folder: it names the client's paths):
                 "repo": "~/path/to/clone", "app": "<repo folder>/", "start": "...", "extra": "..."}}}
 
 For code areas it checks that no file is owned twice and lists files nobody owns, so every file gets
-at most one box. Each brief is the playbook's template, filled in: SCHEMA and skeleton first, owned
+at most one box. It flags an area far larger than the median one (the map finishes when it does), and
+a split into more areas than the depth suggests: such a map is held to the suggested number's floors. Each brief is the playbook's template, filled in: SCHEMA and skeleton first, owned
 files, other areas' files, the routes in the area's files, the must-cover list, flows, the rules, the
-validate command, and the reply format (findings with path:line). Agents write slices to "slices";
+validate command, the reply format (findings with path:line), and in a Unity project the scripts each
+scene, prefab and ScriptableObject asset in the area's files holds (unity.py). Agents write slices to "slices";
 validate, merge with refs.py, then copy them into the map's parts/.
 """
 import json
@@ -27,6 +29,7 @@ import sys
 TOPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(TOPO, "pipeline"))
 import depthcheck  # noqa: E402
+import unity  # noqa: E402
 STEPS = "intake, sources, context, dashboard, analysis, mapping, buildout, delivery, reuse"
 
 RULES = """## Rules
@@ -45,7 +48,33 @@ def files_under(checkout, prefix):
     root = os.path.join(checkout, prefix)
     if os.path.isfile(root):
         return [prefix]
-    return sorted(os.path.relpath(os.path.join(d, f), checkout) for d, _, fs in os.walk(root) for f in fs)
+    return sorted(os.path.relpath(os.path.join(d, f), checkout).replace(os.sep, "/") for d, _, fs in os.walk(root) for f in fs)
+
+
+def lines(path):
+    """A text file's lines; 0 for a binary one (a NUL byte in its first 8 KB), such as an image."""
+    with open(path, "rb") as f:
+        head = f.read(8192)
+        if b"\0" in head:
+            return 0
+        return head.count(b"\n") + sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 16), b""))
+
+
+def median(values):
+    v = sorted(values)
+    return (v[(len(v) - 1) // 2] + v[len(v) // 2]) / 2 if v else 0
+
+
+LARGE = 3   # an area with more than this many times the median area's lines is flagged
+
+
+def large_areas(sizes):
+    """{area: lines} for the areas far larger than the median one: with four areas or more, those over
+    LARGE times the median. They set how long the whole map takes."""
+    if len(sizes) < 4:
+        return {}
+    m = median(sizes.values())
+    return {n: s for n, s in sizes.items() if m and s > LARGE * m}
 
 
 def collapse(owned, every):
@@ -68,12 +97,24 @@ def collapse(owned, every):
 
 
 def code_brief(name, a, cfg, owned, others, routes):
-    mine = [r for r in routes.get(a.get("service"), []) if r[2].split(":")[0] in owned]
+    declared = [r for r in routes.get(a.get("service"), []) if r[2].split(":")[0] in owned]
+    # a route declared in two areas' files (a root router forwarding to a handler) gets one box, in the area
+    # main() names in cfg["_route_owner"]; the other areas reference its id
+    boxer = cfg.get("_route_owner", {})
+    mine, seen_here, elsewhere = [], set(), {}
+    for m, p, loc in declared:
+        who = boxer.get((a.get("service"), m, p), name)
+        if who != name:
+            elsewhere.setdefault((m, p), who)
+        elif (m, p) not in seen_here:
+            seen_here.add((m, p))
+            mine.append((m, p, loc))
     every = cfg["_every"]
     defs = {p: n for p, n in cfg["_defs"].items() if p in owned}
     count = sum(len(n) for n in defs.values())
     level = cfg["_level"]
-    excerpts = f"{level['excerpts']} to {level['excerpts'] + max(2, level['excerpts'] // 2)}" if level["excerpts"] else "a few"
+    n_ex = depthcheck.excerpts_per_area(level, cfg["_share"])
+    excerpts = f"{n_ex} to {n_ex + max(2, n_ex // 2)}" if n_ex else "a few"
     intro = f"- Depth: this map is made at depth `{level['name']}`: {level['about']}.\n"
     if not level["symbols"]:
         depth = intro + ("- Give every module and file that matters a box, and symbol boxes (cited at path:line) only to "
@@ -89,7 +130,7 @@ def code_brief(name, a, cfg, owned, others, routes):
                  f"one-line wrapper) into their parent. The map's depth check fails under {level['symbols']:.0%}. "
                  f"They are:\n" + "\n".join(f"  {p}: {', '.join(n)}" for p, n in sorted(defs.items())) + "\n")
     else:
-        need = depthcheck.symbols_needed(count, level)
+        need = depthcheck.symbols_needed(count, level, cfg["_share"])
         depth = intro + (f"- Public definitions: your files define {count}, too many to box them all. Give at least {need} of "
                  f"them a symbol box (f:<path>#<name>, cited at path:line): the entry points, the core mechanisms, "
                  f"what other areas call, and the public methods that do the work. The map's depth check counts "
@@ -123,7 +164,7 @@ Other areas own (reference by predictable id, never create nodes for them):
 - Every symbol box cites its line: the first path is path:line or path:start-end, never the bare file.
 - Connections: draw what the code does between your own boxes too (calls, reads, writes, what a class
   extends or wraps), not only across areas. The depth check fails when more than {100 - round(depthcheck.CONNECTED_FLOOR * 100)}% of the
-  {'file' if level['connect'] == 'files' else 'symbol'} boxes have no connection, or when there are fewer than {level['excerpts']} excerpts.
+  {'file' if level['connect'] == 'files' else 'symbol'} boxes have no connection, or when the map has too few excerpts.
 - Findings: besides what you notice while mapping, check the code examples in the docs you read and the
   build, test and coverage settings in the manifests against the code, and report every mismatch.
 - Flows (2 to 3, ids flow.{name}.<slug>): {'; '.join(a.get('flows', [])) or 'the main paths through your area'}.
@@ -134,16 +175,29 @@ Other areas own (reference by predictable id, never create nodes for them):
 - A call to a route no server declares: still use its ep: id and say so in the detail; it becomes a contract finding.
 - Group ids of other areas cannot be validated from your slice; point at their file or folder instead.
 
-{RULES}- Before finishing, re-open the files behind your 10 most important nodes and check every claim.
+{RULES}- Other agents map the other areas at the same time: keep any helper script or scratch file of yours in
+  {cfg['map']}/work/{name}/, never in a folder you share with them.
+- Write each finding to {cfg['map']}/work/{name}/findings.md as soon as you find it (path:line and one
+  sentence): a long run can lose what you noted early on, and the file keeps it.
+- Before finishing, re-open the files behind your 10 most important nodes and check every claim.
 - Validate until OK: python3 -I {TOPO}/pipeline/validate.py {cfg['map']} {cfg['slices']}/{name}*.json --repo {cfg['checkout']}
 
 ## Final reply (at most 250 words; no JSON)
 Counts, part files, cross-area and cross-application references, outside services missing from the skeleton,
 names written, anything unsure, and FINDINGS (defects, doc-versus-code mismatches, dead code, committed
-secrets) with path:line, saying which you verified by re-reading the code.
+secrets) with path:line, all of them from your findings.md, saying which you verified by re-reading the code.
 
 ## Routes in your files ({len(mine)})
-""" + "\n".join(f"  {m} {p}   {loc}" for m, p, loc in mine) + "\n"
+""" + "\n".join(f"  {m} {p}   {loc}" for m, p, loc in mine) + "\n" + (
+        f"\nAlso declared in your files, boxed by another area: reference these ids, don't box them again\n"
+        + "\n".join(f"  {m} {p}   (area {who})" for (m, p), who in sorted(elsewhere.items())) + "\n" if elsewhere else "") + unity_part(cfg, owned)
+
+
+def unity_part(cfg, owned):
+    """In a Unity project: the scripts each scene, prefab and ScriptableObject asset in the area's files holds."""
+    text = unity.markdown(cfg["checkout"], wanted=owned, heading="##")
+    return ("\n" + text + "\nUse this list for which scripts each scene and prefab holds instead of searching those "
+            "files; box the scenes as modules citing the .unity file.\n") if text else ""
 
 
 def engagement_brief(name, a, cfg):
@@ -195,29 +249,29 @@ def main():
         return
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    cfg = json.load(open(sys.argv[1]))
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
     for k in ("map", "checkout", "out", "slices"):
         cfg[k] = os.path.expanduser(cfg[k])
     os.makedirs(cfg["out"], exist_ok=True)
     os.makedirs(cfg["slices"], exist_ok=True)
-    routes = {s: json.load(open(os.path.expanduser(p))) for s, p in cfg.get("routes", {}).items()}
+    routes = {s: json.load(open(os.path.expanduser(p), encoding="utf-8")) for s, p in cfg.get("routes", {}).items()}
     code = {n: a for n, a in cfg["areas"].items() if a.get("kind", "code") == "code"}
     apps = sorted({a.get("app", "") for a in code.values()})
     every = sorted(f for app in apps for f in files_under(cfg["checkout"], app))
     cfg["_every"] = every
-    cfg["_defs"] = {p: n for p, n in depthcheck.public_defs(cfg["checkout"]).items() if p in set(every)}
+    cfg["_defs"] = {p: n for p, n in depthcheck.public_defs(cfg["checkout"], depthcheck.map_vendored(cfg["map"])).items() if p in set(every)}
     code_areas = sum(1 for a in cfg["areas"].values() if a.get("kind", "code") == "code")
     cfg["_level"] = depthcheck.map_level(cfg["map"])
-    import init   # imported here: it reads this machine's settings
-    code_files = sum(1 for f in every if init.LANGS.get(f.rsplit(".", 1)[-1].lower()) not in (None, *init.NOT_CODE)
-                     and not set(f.split("/")) & init.VENDORED)
-    suggested = init.agents_at(cfg["_level"], code_files, sum(len(n) for n in cfg["_defs"].values()))
-    most = max(int(x) for x in __import__("re").findall(r"\d+", suggested))
+    total_defs = sum(len(n) for n in cfg["_defs"].values())
+    most = depthcheck.sized_areas(cfg["checkout"], cfg["_level"], total_defs)
+    floors = depthcheck.floor_areas(max(1, code_areas), most)
+    cfg["_share"] = floors / max(1, code_areas)
     if code_areas > most:
-        print(f"MORE AREAS THAN SUGGESTED: {code_areas} code areas where depth {cfg['_level']['name']} suggests {suggested}. "
-              f"Every area is a mapping agent and adds to what the depth check asks, so the map costs more; "
-              f"tell the user why before going on, or merge areas.")
-    cfg["_full"] = depthcheck.full_depth(sum(len(n) for n in cfg["_defs"].values()), max(1, code_areas), cfg["_level"])
+        print(f"MORE AREAS THAN SUGGESTED: {code_areas} code areas where depth {cfg['_level']['name']} suggests at most "
+              f"{most}. The depth check holds the map to the floors of {most} areas, divided among the {code_areas}, so "
+              f"the map finishes sooner but goes no deeper. Every area is an agent running at once, and each "
+              f"boundary between areas is references to check after merging; tell the user the plan before going on.")
+    cfg["_full"] = depthcheck.full_depth(total_defs, floors, cfg["_level"])
     owned = {}
     for n, a in code.items():
         fs = set()
@@ -231,6 +285,18 @@ def main():
                 print(f"OWNED TWICE {f}: {seen[f]} and {n}")
                 problems += 1
             seen[f] = n
+    route_owner = {}
+    for n, a in code.items():
+        for m, p, loc in routes.get(a.get("service"), []):
+            if loc.split(":")[0] in set(owned[n]):
+                who = route_owner.setdefault((a.get("service"), m, p), n)
+                if who != n:
+                    print(f"ROUTE IN TWO AREAS {m} {p}: {who} boxes it, {n} references it ({loc})")
+    cfg["_route_owner"] = route_owner
+    sizes = {n: sum(lines(os.path.join(cfg["checkout"], f)) for f in fs) for n, fs in owned.items()}
+    for n, size in sorted(large_areas(sizes).items(), key=lambda kv: -kv[1]):
+        print(f"LARGE AREA {n}: {size:,} lines, {size / median(sizes.values()):.0f} times the median area. The map "
+              f"finishes when its largest area does, so split it (its tests, examples or docs by folder).")
     unowned = [f for f in every if f not in seen]
     if unowned:
         print(f"{len(unowned)} file(s) nobody owns (fine for trivia, not for code):")
@@ -243,7 +309,7 @@ def main():
         else:
             text = engagement_brief(n, a, cfg)
         path = os.path.join(cfg["out"], f"{n}.md")
-        open(path, "w").write(text)
+        open(path, "w", encoding="utf-8").write(text)
         print(f"  {n:24} {len(owned.get(n, [])):5} files  -> {path}")
     sys.exit(1 if problems else 0)
 

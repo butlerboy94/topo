@@ -33,8 +33,12 @@ about 30 minutes by eleven agents. 2,120 boxes, 2,763 connections and four guide
 three applications, with every one of its 835 function-level boxes citing a line that matches. Its
 analysis is in [`maps/saleor/ANALYSIS.md`](maps/saleor/ANALYSIS.md).
 
-The same website link opens the **gallery**: FastAPI, the MCP Python SDK and Hono, each mapped with
-Topo at standard depth with 36 to 61 million tokens each, with their sources in [`gallery/`](gallery/).
+The same website link opens the **gallery**: FastAPI, the MCP Python SDK, Hono, Chop Chop (Unity's
+open-source game, read from its C# and its scenes and prefabs) and Miniflux (a feed reader in Go), each
+mapped with Topo at standard depth, the first three with 36 to 61 million tokens each, Chop Chop's three
+mapping agents with 49 million and Miniflux's four with 88 million,
+with their sources in [`gallery/`](gallery/). `pipeline/tokens.py` sums a run's tokens from its Claude
+Code transcripts.
 
 ![The Saleor example map at its top level: three applications, the outside services they use, and the connections between them](docs/saleor-overview.jpg)
 
@@ -43,8 +47,9 @@ Topo at standard depth with 36 to 61 million tokens each, with their sources in 
 You need git, Python 3.10 or later (the standard library only) and a coding agent:
 [Claude Code](https://docs.claude.com/en/docs/claude-code/overview) or Codex as a plugin, or any agent
 that can read files and run commands (see [Other agents](#other-agents)), on macOS or Linux. On Windows, run
-it inside [WSL](https://learn.microsoft.com/windows/wsl/install): the mapping scripts use only Python
-and git, but the checks and the leak-guard hook are shell scripts, and Windows itself is untested.
+it inside [WSL](https://learn.microsoft.com/windows/wsl/install). The mapping scripts use only Python
+and git, and their unit tests pass on Windows itself in CI, but mapping there is untried, and the checks
+(`test/run.sh`) and the leak-guard hook are shell scripts.
 Topo installs as a Claude Code plugin. Clone this repository once, then add it as a plugin
 marketplace and install the plugin from it:
 
@@ -99,7 +104,11 @@ The `map` skill runs the whole method:
 
 1. `pipeline/init.py` takes a snapshot of each repository's last commit, sets up the map folder at
    `~/topo-maps/<name>/` and writes an orientation: languages, the largest folders, manifests, entry
-   points and how many mapping agents the code needs.
+   points and how many mapping agents the code needs. Vendored folders (`vendor/`, `node_modules/`,
+   Unity's `Assets/Standard Assets/` and `Assets/Plugins/`) don't count as the project's code, and
+   neither do the methods Unity calls by name, such as `Update`, when the depth check counts public
+   definitions. A library copied into a folder of the project's own naming (`lib/`, `Assets/Addons/`)
+   is left out too once `topo.config.json` lists it under `"vendored"`.
 2. Claude reads the docs and entry points, draws the top levels (applications, subsystems and outside
    services) and splits the code into areas.
 3. One mapping agent per area reads its code and writes its slice of the map, citing files and lines.
@@ -117,6 +126,11 @@ anywhere static. `ANALYSIS.md` (coupling, the most depended-on parts, duplicatio
 **How long, and how much.** At standard depth, a small repository (up to about a hundred code files) is
 one agent and takes minutes. Larger code gets one agent per area of about 100 to 300 boxes, all running
 in parallel, so the time stays about the same while usage grows: the Saleor example took eleven agents.
+A map takes as long as its largest area, so splitting into more, smaller areas makes it finish sooner,
+and the depth check still holds it to the floors of the suggested number, so it goes no deeper; the
+briefs flag an area far larger than the rest. In a test on werkzeug at standard, 24 small areas mapped
+in 6 minutes where 3 large ones took 19, with fewer tokens, and left more references between areas to
+fix after merging.
 Each agent works through a full context of reading, so the skill tells you the plan and waits for your
 yes before it launches more than four. In Claude Code the mapping agents run on Sonnet, which in our
 tests mapped as deep as Opus at a lower price per token, since the depth check holds every map to the
@@ -184,7 +198,9 @@ ask a finished map about the code in front of it, in Claude Code and in Codex al
 
 Ask in plain words ("what depends on the function I'm changing?") and the agent picks the tools. The
 server reads the maps in `~/topo-maps/` (and the folders listed in `$TOPO_MAPS`), never changes them,
-and says when a clone has moved on since its map was made. It needs only Python. Any other MCP client
+and says when a clone has moved on since its map was made. With several maps, it answers from the one
+whose clone holds the project you're in: the workspace your client shares with it (its MCP roots, which
+is how it knows under Codex), else the folder the client started it in. It needs only Python. Any other MCP client
 (Cursor, Gemini CLI and others) starts it with this in its MCP settings:
 
 ```json
@@ -216,7 +232,9 @@ and says when a clone has moved on since its map was made. It needs only Python.
 - **Insights.** The strongest coupling between subsystems, the most depended-on parts, unfinished work
   with the most dependents, and build status by subsystem.
 - **Stack, search, boundaries and export.** Every outside service and technology, search with `/`,
-  what the map covers and where its risk is, and PNG export of any view.
+  what the map covers and where its risk is, and export of any view: a PNG image, or an SVG drawing of
+  its boxes, labels and connections (`export svg` in the search field) that stays sharp in slides and
+  can be edited.
 - **One file.** Each map is a single HTML page: d3 comes from cdnjs and fonts from Google Fonts,
   everything else is inline. Light and dark themes and a phone layout.
 
@@ -230,17 +248,28 @@ and says when a clone has moved on since its map was made. It needs only Python.
    `pipeline/checkout.py` after that).
 2. **Draw the skeleton**: one box per application, its subsystems and the outside services.
 3. **Split the code into areas** and write one brief per mapping agent (`pipeline/brief.py`), which
-   catches files owned twice.
+   catches files owned twice. A route declared in two areas' files (a root router that forwards to a
+   handler elsewhere) is boxed by the first area only; the other's brief says to reference its id. In a Unity project, `pipeline/unity.py` lists which scripts each scene,
+   prefab and ScriptableObject asset holds (`init.py` writes it to `unity.md`), and each brief carries
+   the part for its own files; many assets of one script, or prefabs in one folder holding the same
+   scripts, share a line. A scene names the prefabs it places by folder and only counts scenery, the
+   prefabs with no scripts in them or in what they place, which the list leaves out.
+   Binary-serialized projects give the scripts but not their field values.
 4. **Map in parallel**: one agent per area writes a slice of the map in the format
    [`pipeline/SCHEMA.md`](pipeline/SCHEMA.md) defines, and validates it against the code
-   (`pipeline/validate.py --repo`).
-5. **Merge and check**: `finish.py` copies the slices into the map and runs every check in one step:
+   (`pipeline/validate.py --repo`). Each agent writes its findings to a file in the map's `work/` folder
+   as it finds them, so a long run keeps the early ones. An agent that stops partway (a usage limit) is resumed rather than
+   started again, since a new one reads its whole area again.
+5. **Merge and check**: `finish.py` copies the slices into the map, names every area whose slice is
+   missing, cut off or empty, and runs every check in one step:
    `validate.py` on the slices together, `refs.py` (references with no exact box), `build.py` (the
    page), `symcheck.py`, which checks that every symbol cites the line where it is defined, and
    `depthcheck.py`, which checks that the code's public definitions have boxes. Their floors are what
    keep a map's depth and precision the same whichever model draws it.
 6. **Analyze**: `analyze.py` writes the connections between applications, coupling, the most
-   depended-on parts, duplication, unfinished work and a draft build-out plan.
+   depended-on parts, duplication, unfinished work and a draft build-out plan. Calls into the code from
+   an engine, the hosting platform or a person (Unity running `Update`, a user's click) don't count as
+   coupling; the analysis says how many it left out.
 
 To keep a map current, `drift.py` lists the boxes whose cited lines changed since the mapped commit,
 grouped by area, so only those agents run again. `contracts.py` checks every route a caller uses
@@ -278,7 +307,9 @@ pipeline/SCHEMA.md           the slice format mapping agents write
 pipeline/*.py                init, checkout, routes, brief, validate, build, refs, symcheck, depthcheck, finish,
                              analyze, stack_report, drift, contracts, skim, anonymize, generalize, leakscan,
                              settings, depths (depths.json: overview, standard, deep), features (the
-                             Features view), mcp_server (the map server for coding agents)
+                             Features view), mcp_server (the map server for coding agents), unity
+                             (which scripts each Unity scene and prefab holds), tokens (a run's token
+                             use, from its transcripts)
 hooks/                       the leak guard as a pre-commit hook
 test/                        unit tests, the browser smoke test and run.sh
 maps/saleor/                 the example map: config, skeleton, slices, flows, page and analysis

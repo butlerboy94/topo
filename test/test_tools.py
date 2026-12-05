@@ -1,6 +1,8 @@
 """Tests for the mapping tools (checkout, drift, routes, brief, contracts, the slice validator) on throwaway git repositories.
 usage (from topo/): python3 -I -m unittest discover -s test -p 'test_*.py'
 """
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,11 +15,11 @@ PIPE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pipeline"
 
 
 def sh(cwd, *args):
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=True).stdout
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=True, encoding="utf-8").stdout
 
 
 def tool(name, *args):
-    return subprocess.run([sys.executable, "-I", os.path.join(PIPE, name), *args], capture_output=True, text=True)
+    return subprocess.run([sys.executable, "-I", os.path.join(PIPE, name), *args], capture_output=True, text=True, encoding="utf-8")
 
 
 class Repo:
@@ -31,7 +33,7 @@ class Repo:
     def write(self, path, text):
         full = os.path.join(self.root, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
-        Path(full).write_text(text)
+        Path(full).write_text(text, encoding="utf-8")
 
     def commit(self, msg="c"):
         sh(self.root, "git", "add", "-A")
@@ -50,12 +52,12 @@ class Tools(unittest.TestCase):
         self.map = os.path.join(self.t, "map")
         os.makedirs(os.path.join(self.map, "parts"))
         Path(self.map, "topo.config.json").write_text(json.dumps(
-            {"repos": [{"key": "app:x", "name": "X", "commit": self.base, "prefix": "app/"}]}))
-        Path(self.map, "clones.json").write_text(json.dumps({"app:x": self.repo.root}))
+            {"repos": [{"key": "app:x", "name": "X", "commit": self.base, "prefix": "app/"}]}), encoding="utf-8")
+        Path(self.map, "clones.json").write_text(json.dumps({"app:x": self.repo.root}), encoding="utf-8")
         Path(self.map, "parts", "core.json").write_text(json.dumps({"area": "core", "nodes": [
             {"id": "f:app/src/a.py#early", "paths": ["app/src/a.py:2-4"]},
             {"id": "f:app/src/a.py#late", "paths": ["app/src/a.py:15-18"]},
-            {"id": "f:app/src/b.py", "paths": ["app/src/b.py"]}], "edges": []}))
+            {"id": "f:app/src/b.py", "paths": ["app/src/b.py"]}], "edges": []}), encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -65,10 +67,10 @@ class Tools(unittest.TestCase):
         out = os.path.join(self.t, "checkout")
         r = tool("checkout.py", self.map, "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(Path(out, "app", "src", "b.py").read_text(), "x = 1\n")
+        self.assertEqual(Path(out, "app", "src", "b.py").read_text(encoding="utf-8"), "x = 1\n")
 
     def test_drift_tells_cited_lines_from_the_rest(self):
-        text = Path(self.repo.root, "src/a.py").read_text().replace("line 3\n", "line three\n")
+        text = Path(self.repo.root, "src/a.py").read_text(encoding="utf-8").replace("line 3\n", "line three\n")
         self.repo.write("src/a.py", text)
         sh(self.repo.root, "git", "rm", "-q", "src/b.py")
         self.repo.write("src/new/c.py", "y = 1\n")
@@ -76,7 +78,7 @@ class Tools(unittest.TestCase):
         out = os.path.join(self.t, "drift.json")
         r = tool("drift.py", self.map, "--out", out, "--fail-on-drift")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        rep = json.loads(Path(out).read_text())["repos"][0]
+        rep = json.loads(Path(out).read_text(encoding="utf-8"))["repos"][0]
         reasons = {i["id"]: i["reason"] for i in rep["areas"]["core"]}
         self.assertEqual(reasons, {"f:app/src/a.py#early": "cited lines changed",
                                    "f:app/src/a.py#late": "file changed", "f:app/src/b.py": "gone"})
@@ -95,7 +97,7 @@ class Tools(unittest.TestCase):
         out = os.path.join(self.t, "routes.json")
         r = tool("routes.py", self.repo.root, "api", "--prefix", "app/", "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
-        rows = json.loads(Path(out).read_text())
+        rows = json.loads(Path(out).read_text(encoding="utf-8"))
         self.assertIn(["GET", "/health", "app/api/main.py:4"], rows)
         self.assertIn(["POST", "/v1/items/{key}", "app/api/items.py:3"], rows)
 
@@ -218,10 +220,25 @@ class Tools(unittest.TestCase):
             "srv/routes_test.go",
             'package main\nfunc TestX() { http.HandleFunc("/ignored", nil) }\n',
         )
+        # Go 1.22 patterns through Handle; a Handle with no method on a folder mounts another handler
+        self.repo.write(
+            "srv/servemux.go",
+            'package main\nfunc routes(mux *http.ServeMux) {\n'
+            '\tmux.Handle("GET /reader/token", auth(token))\n'
+            '\tmux.Handle("/v1/", api.NewHandler())\n'
+            '\tmux.HandleFunc("GET /{$}", home)\n'
+            '\tmux.HandleFunc("GET /files/{path...}", files)\n'
+            '}\n',
+        )
+        # a Go test-helper package serves fixtures, not the product
+        self.repo.write(
+            "srv/servertest/fixture.go",
+            'package servertest\nfunc New() { mux.HandleFunc("GET /feed.xml", feed) }\n',
+        )
         out = os.path.join(self.t, "go-routes.json")
         r = tool("routes.py", self.repo.root, "srv", "--out", out)
         self.assertEqual(r.returncode, 0, r.stderr)
-        rows = json.loads(Path(out).read_text())
+        rows = json.loads(Path(out).read_text(encoding="utf-8"))
         self.assertIn(["GET", "/health", "srv/nethttp.go:3"], rows)
         self.assertIn(["POST", "/webhooks", "srv/nethttp.go:4"], rows)
         self.assertIn(["GET", "/api/v1/orders", "srv/gin_echo.go:5"], rows)
@@ -236,6 +253,11 @@ class Tools(unittest.TestCase):
         self.assertFalse(any(p == "/ignored" for _, p, _ in rows))
         self.assertFalse(any(p == "/vendored" for _, p, _ in rows))
         self.assertFalse(any(loc.startswith("srv/client.go:") for _, _, loc in rows))
+        self.assertIn(["GET", "/reader/token", "srv/servemux.go:3"], rows)
+        self.assertFalse(any(loc == "srv/servemux.go:4" for _, _, loc in rows))
+        self.assertIn(["GET", "/", "srv/servemux.go:5"], rows)
+        self.assertIn(["GET", "/files/{path}", "srv/servemux.go:6"], rows)
+        self.assertFalse(any(loc.startswith("srv/servertest/") for _, _, loc in rows))
 
     def test_brief_catches_double_ownership(self):
         areas = {"map": self.map, "checkout": self.repo.root, "out": os.path.join(self.t, "briefs"),
@@ -243,18 +265,43 @@ class Tools(unittest.TestCase):
                      "one": {"app": "src/", "own": ["src/"]},
                      "two": {"app": "src/", "own": ["src/b.py"]}}}
         path = os.path.join(self.t, "areas.json")
-        Path(path).write_text(json.dumps(areas))
+        Path(path).write_text(json.dumps(areas), encoding="utf-8")
         r = tool("brief.py", path)
         self.assertEqual(r.returncode, 1)
         self.assertIn("OWNED TWICE src/b.py", r.stdout)
         # two areas for two code files: more than the depth suggests, so it says so
-        self.assertIn("MORE AREAS THAN SUGGESTED: 2 code areas where depth standard suggests 1", r.stdout)
-        brief = Path(self.t, "briefs", "one.md").read_text()
+        self.assertIn("MORE AREAS THAN SUGGESTED: 2 code areas where depth standard suggests at most 1", r.stdout)
+        brief = Path(self.t, "briefs", "one.md").read_text(encoding="utf-8")
         self.assertIn("pipeline/SCHEMA.md", brief)
         self.assertNotIn("MAPPING_PLAYBOOK", brief)   # the brief stands alone: agents don't read the playbook
+        self.assertIn(f"{self.map}/work/one/", brief)  # agents run at once: each keeps its scratch files apart
         help_ = tool("brief.py", "--help")
         self.assertEqual(help_.returncode, 0)
         self.assertIn('"areas"', help_.stdout)
+
+    def test_brief_gives_a_route_declared_in_two_areas_to_one(self):
+        # a root router declares a route and forwards it to a handler in another area (Miniflux's
+        # POST /accounts/ClientLogin): both agents boxed it, and the merge failed on a duplicate id
+        routes = os.path.join(self.t, "routes.json")
+        Path(routes).write_text(json.dumps([["POST", "/login", "src/a.py:3"], ["GET", "/a", "src/a.py:5"],
+                                            ["POST", "/login", "src/b.py:1"], ["GET", "/b", "src/b.py:1"]]),
+                                encoding="utf-8")
+        areas = {"map": self.map, "checkout": self.repo.root, "out": os.path.join(self.t, "briefs"),
+                 "slices": os.path.join(self.t, "slices"), "routes": {"web": routes}, "areas": {
+                     "root": {"app": "src/", "service": "web", "own": ["src/a.py"]},
+                     "api": {"app": "src/", "service": "web", "own": ["src/b.py"]}}}
+        path = os.path.join(self.t, "areas.json")
+        Path(path).write_text(json.dumps(areas), encoding="utf-8")
+        r = tool("brief.py", path)
+        self.assertIn("ROUTE IN TWO AREAS POST /login: root boxes it, api references it (src/b.py:1)", r.stdout)
+        root = Path(self.t, "briefs", "root.md").read_text(encoding="utf-8")
+        api = Path(self.t, "briefs", "api.md").read_text(encoding="utf-8")
+        self.assertIn("## Routes in your files (2)\n  POST /login   src/a.py:3", root)
+        self.assertIn("## Routes in your files (1)\n  GET /b   src/b.py:1", api)
+        self.assertIn("boxed by another area: reference these ids, don't box them again\n  POST /login   (area root)", api)
+        self.assertNotIn("boxed by another area", root)
+        # findings go to a file as they are found, so a long run that loses its early context keeps them
+        self.assertIn(f"{self.map}/work/api/findings.md", api)
 
 
 
@@ -277,18 +324,59 @@ class DepthCheck(unittest.TestCase):
                 "web/types.generated.ts": "export const generatedThing = 1\n",
                 "web/generated/graphql.ts": "export function gql() {}\n",
                 "web/schema.ts": "// Code generated by a tool. DO NOT EDIT.\nexport function made() {}\n",
+                "Input/GameInput.cs": "// GENERATED AUTOMATICALLY FROM 'Assets/Settings/Input/GameInput.inputactions'\n\n"
+                                      "public class GameInput { public void Enable() { } }\n",   # Unity's Input System
                 "web/model.ts": "export type Order = {id: string}\nexport interface Line {}\nexport function total() {}\n",
                 "README.md": "# not code\n",
+                # the public methods of exported classes: not constructors, private ones or what a comment
+                # or a string says
+                "web/basket.ts": "export class Basket<T = Item> extends Base implements Shop {\n"
+                                 "  private items: Item[] = [];\n  static create(): Basket { return new Basket(); }\n"
+                                 "  constructor(private api: Api) { super(); }\n"
+                                 "  async add(item: Item): Promise<void> { if (item) { this.items.push(item); } }\n"
+                                 "  get size() { return this.items.length; }\n  private recount() {}\n"
+                                 "  protected hook() {}\n  #secret() {}\n  onClick = () => { this.add(x) };\n"
+                                 "  // remove(item) {}\n  label = \"fake(\";\n}\nclass Hidden { visible() {} }\n",
+                "src/shop/Order.java": "package shop;\n@Entity\npublic class Order extends Base\n"
+                                       "        implements Serializable {\n"
+                                       "    private final List<Line> lines = new ArrayList<>();\n"
+                                       "    public Order(String id) { this.id = id; }\n"
+                                       "    public BigDecimal total() { return sum(l -> { return l.price(); }); }\n"
+                                       "    @Override\n    public String toString() { return \"Order(\" + id + \")\"; }\n"
+                                       "    public static <T> List<T> copy(List<T> xs) { return xs; }\n"
+                                       "    void packagePrivate() {}\n    private void recalc() {}\n}\n",
+                "src/shop/Repo.java": "package shop;\npublic interface Repo { Order find(String id); private void helper() {} }\n",
+                "app/Cart.kt": "package app\n\ndata class Line(val sku: String, val qty: Int = 1)\nclass Cart(\n"
+                               "    private val repo: Repo,\n) : Base(), Shop {\n    fun add(line: Line) { lines += line }\n"
+                               "    override suspend fun checkout(): Receipt = repo.save(this)\n"
+                               "    private fun recount() {}\n    internal fun audit() {}\n"
+                               "    companion object { fun empty() = Cart(Repo()) }\n}\n"
+                               "private class Secret { fun leak() {} }\nfun topLevel() {}\n",
+                "app/src/jvmTest/CartCheck.kt": "class CartCheck { fun adds() {} }\n",   # a test source set
+                "Shop/Checkout.cs": "namespace Shop\n{\n    [Serializable]\n    public sealed class Checkout : IDisposable\n    {\n"
+                                    "        public Checkout(Cart cart) { _cart = cart; }\n"
+                                    "        public decimal Total => _cart.Sum();\n"
+                                    "        public async Task<Receipt> PayAsync(Card card) { if (card == null) { throw new E(); } }\n"
+                                    "        public static T Parse<T>(string s) where T : new() { return new T(); }\n"
+                                    "        void IDisposable.Dispose() { }\n        internal void Audit() { }\n"
+                                    "        private void Log(string m) { }\n    }\n"
+                                    "    public interface IGateway { Task<Receipt> Charge(Card card); }\n"
+                                    "    internal class Hidden { public void Visible() { } }\n}\n",
             }
             for rel, text in files.items():
                 Path(t, rel).parent.mkdir(parents=True, exist_ok=True)
-                Path(t, rel).write_text(text)
+                Path(t, rel).write_text(text, encoding="utf-8")
             self.assertEqual(depthcheck.public_defs(t), {
                 "pkg/core.py": ["Engine", "Engine.run", "start"],
                 "web/api.ts": ["fetchOrders", "Cart", "App"],
                 "svc/main.go": ["Serve", "Order", "Order.Total"],
                 "lib/src/lib.rs": ["parse", "Token"],
-                "web/model.ts": ["total"]})   # generated files and TypeScript types don't count
+                "web/model.ts": ["total"],   # generated files and TypeScript types don't count
+                "web/basket.ts": ["Basket", "Basket.create", "Basket.add", "Basket.size", "Basket.onClick"],
+                "src/shop/Order.java": ["Order", "Order.total", "Order.toString", "Order.copy"],
+                "src/shop/Repo.java": ["Repo", "Repo.find"],   # an interface's methods are public
+                "app/Cart.kt": ["Line", "Cart", "Cart.add", "Cart.checkout", "topLevel"],
+                "Shop/Checkout.cs": ["Checkout", "Checkout.PayAsync", "Checkout.Parse", "IGateway", "IGateway.Charge"]})
             have = depthcheck.boxed(["f:pkg/core.py#Engine.run", "f:web/api.ts#Cart", "f:pkg/core.py", "f:svc/main.go#Total"])
             self.assertEqual(have, {"pkg/core.py": {"Engine", "Engine.run"}, "web/api.ts": {"Cart"},
                                     "svc/main.go": {"Total"}})
@@ -298,11 +386,23 @@ class DepthCheck(unittest.TestCase):
             # a file that defines one or two public names is mapped at symbol level by its own file box
             Path(t, "map").mkdir()
             Path(t, "map", "topo-data.json").write_text(json.dumps({"nodes": [
-                {"id": "f:web/model.ts"}, {"id": "f:pkg/core.py"}], "edges": []}))
+                {"id": "f:web/model.ts"}, {"id": "f:pkg/core.py"}], "edges": []}), encoding="utf-8")
             c = depthcheck.check(os.path.join(t, "map"), t, "standard")
             self.assertNotIn("web/model.ts", c["missing"])        # one public name: its file box counts
             self.assertIn("pkg/core.py", c["missing"])            # three: they need boxes of their own
             self.assertEqual(c["per_area"][0][1], 1)
+            # and so it is held to the connection floor like the symbol boxes it stands in for
+            self.assertEqual((c["per_area"][0][4], c["standins"], c["measured"], c["lone"]), (1, 1, 1, ["f:web/model.ts"]))
+            Path(t, "map", "topo-data.json").write_text(json.dumps({"nodes": [
+                {"id": "f:web/model.ts"}, {"id": "f:pkg/core.py"}, {"id": "f:pkg/core.py#start"}],
+                "edges": [{"from": "f:web/model.ts", "to": "f:pkg/core.py#start", "kind": "calls"}]}), encoding="utf-8")
+            c = depthcheck.check(os.path.join(t, "map"), t, "standard")
+            self.assertEqual((c["per_area"][0][1], c["per_area"][0][4], c["measured"], c["lone"]), (2, 1, 2, []))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                depthcheck.report(os.path.join(t, "map"), t)
+            self.assertIn("1 symbol boxes and 1 file box of files with one or two public names", out.getvalue())
+            self.assertIn("symbol boxes and the file boxes standing in for them with a connection: 2/2", out.getvalue())
             # an area's symbol boxes: 65% of its public definitions, counting at most 75
             self.assertEqual((depthcheck.symbols_needed(54), depthcheck.symbols_needed(623)), (36, 49))
             # the three depths: an overview needs no symbol boxes, deep counts every public definition
@@ -310,6 +410,98 @@ class DepthCheck(unittest.TestCase):
             self.assertEqual([depthcheck.full_depth(623, 3, lv) for lv in ("overview", "standard", "deep")],
                              [False, False, True])
             self.assertTrue(depthcheck.full_depth(54, 1, "standard"))
+
+    def test_a_unity_project(self):
+        sys.path.insert(0, PIPE)
+        import depthcheck
+        import init
+        with tempfile.TemporaryDirectory() as t:
+            files = {
+                # the engine calls Update and OnTriggerEnter2D by name; Reset here is the game's own method
+                "Assets/Scripts/Coin.cs": "using UnityEngine;\nnamespace Game {\n    public class Coin : MonoBehaviour {\n"
+                                          "        public void Update() {}\n        public virtual void OnTriggerEnter2D(Collider2D c) {}\n"
+                                          "        public void Collect() {}\n        public void Reset() {}\n    }\n}\n",
+                # outside a Unity script those names are ordinary methods
+                "Server/Clock.cs": "namespace Server {\n    public class Clock {\n        public void Update() {}\n        public void Tick() {}\n    }\n}\n",
+                # Unity's vendored folders sit directly under Assets/; a Plugins folder elsewhere is the project's own
+                "Assets/Standard Assets/Input/Joystick.cs": "using UnityEngine;\npublic class Joystick : MonoBehaviour {\n    public void Move() {}\n}\n",
+                "Assets/Plugins/Save/SaveGame.cs": "public static class SaveGame {\n    public static void Save() {}\n}\n",
+                "Server/Plugins/Mailer.cs": "public class Mailer {\n    public void Send() {}\n}\n",
+            }
+            for p, body in files.items():
+                Path(t, p).parent.mkdir(parents=True, exist_ok=True)
+                Path(t, p).write_text(body, encoding="utf-8")
+            defs = depthcheck.public_defs(t)
+            self.assertEqual(defs["Assets/Scripts/Coin.cs"], ["Coin", "Coin.Collect", "Coin.Reset"])
+            self.assertEqual(defs["Server/Clock.cs"], ["Clock", "Clock.Update", "Clock.Tick"])
+            self.assertEqual(sorted(defs), ["Assets/Scripts/Coin.cs", "Server/Clock.cs", "Server/Plugins/Mailer.cs"])
+            self.assertEqual(depthcheck.code_file_count(t), 3)
+            self.assertEqual(init.survey(t)["code"], 3)     # ORIENT.md sizes the map the same way
+
+    def test_a_map_names_its_own_vendored_folders(self):
+        sys.path.insert(0, PIPE)
+        import depthcheck
+        with tempfile.TemporaryDirectory() as t:
+            co, m = os.path.join(t, "checkout"), os.path.join(t, "map")
+            files = {"Assets/Scripts/Coin.cs": "public class Coin {\n    public void Collect() {}\n    public void Spin() {}\n}\n",
+                     # a tween library the project copied into a folder of its own naming
+                     "Assets/Addons/Tween/Tweener.cs": "public static class Tweener {\n    public static void Fade() {}\n    public static void Move() {}\n}\n",
+                     "Assets/AddonsGuide.cs": "public class AddonsGuide {\n    public void Show() {}\n    public void Hide() {}\n}\n"}
+            for p_, body in files.items():
+                Path(co, p_).parent.mkdir(parents=True, exist_ok=True)
+                Path(co, p_).write_text(body, encoding="utf-8")
+            Path(m).mkdir()
+            Path(m, "topo-data.json").write_text(json.dumps({"nodes": [{"id": "f:Assets/Scripts/Coin.cs#Coin"}], "edges": []}), encoding="utf-8")
+            Path(m, "topo.config.json").write_text(json.dumps({"vendored": ["Assets/Addons/"]}), encoding="utf-8")
+            self.assertEqual(depthcheck.map_vendored(m), ("Assets/Addons/",))
+            self.assertEqual(sorted(depthcheck.public_defs(co, depthcheck.map_vendored(m))), ["Assets/AddonsGuide.cs", "Assets/Scripts/Coin.cs"])
+            self.assertEqual((depthcheck.code_file_count(co), depthcheck.code_file_count(co, ("Assets/Addons/",))), (3, 2))
+            c = depthcheck.check(m, co, "standard")
+            self.assertEqual((c["total"], c["vendored"]), (6, (("Assets/Addons/",), 3)))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                depthcheck.report(m, co)
+            self.assertIn("left out: 3 in the 1 vendored prefix topo.config.json names (Assets/Addons/)", out.getvalue())
+            self.assertNotIn("Tweener", out.getvalue())
+            # a brief doesn't ask its agent to box them
+            Path(m, "areas.json").write_text(json.dumps({"map": m, "checkout": co, "out": os.path.join(t, "briefs"),
+                "slices": os.path.join(t, "slices"), "areas": {"game": {"app": "", "parents": ["g.game"], "prefixes": ["g"],
+                "budget": 50, "own": ["Assets/"]}}}), encoding="utf-8")
+            subprocess.run([sys.executable, "-I", os.path.join(PIPE, "brief.py"), os.path.join(m, "areas.json")],
+                           check=True, capture_output=True)
+            text = Path(t, "briefs", "game.md").read_text(encoding="utf-8")
+            self.assertIn("Coin.Collect", text)
+            self.assertNotIn("Tweener.Fade", text)
+            # anything but a list of path prefixes is refused
+            Path(m, "topo.config.json").write_text(json.dumps({"vendored": "Assets/Addons/"}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                depthcheck.map_vendored(m)
+
+    def test_more_areas_finish_sooner_not_deeper(self):
+        sys.path.insert(0, PIPE)
+        import depthcheck
+        # the floors are set for the areas the depth suggests, never for more
+        self.assertEqual([depthcheck.floor_areas(n, 3) for n in (1, 3, 18)], [1, 3, 3])
+        # standard on 623 definitions in 3 areas: 49 symbol boxes each, about 147 in all; in 18 areas the
+        # cap of 75 is divided by 6, so each needs 9 and the map about the same in all
+        self.assertEqual(depthcheck.symbols_needed(350, "standard", 3 / 18), 9)
+        self.assertEqual(depthcheck.symbols_needed(30, "standard", 3 / 18), 9)
+        self.assertEqual(depthcheck.symbols_needed(5, "standard", 3 / 18), 4)
+        self.assertEqual(depthcheck.symbols_needed(350, "deep", 7 / 18), 228)   # deep has no cap to divide
+        # excerpts are divided the same way, at least 2 an area; an overview's 3 an area stay at least 2
+        self.assertEqual([depthcheck.excerpts_per_area("standard", s) for s in (1, 3 / 18)], [10, 2])
+        self.assertEqual(depthcheck.excerpts_per_area("overview", 1 / 5), 2)
+        # whether every definition fits is decided by the suggested areas: 18 areas don't make standard deep
+        self.assertFalse(depthcheck.full_depth(623, depthcheck.floor_areas(18, 3), "standard"))
+        self.assertTrue(depthcheck.full_depth(623, 18, "standard"))
+
+    def test_brief_flags_an_area_far_larger_than_the_rest(self):
+        sys.path.insert(0, PIPE)
+        import brief
+        sizes = {"a": 1000, "b": 1200, "c": 900, "tests": 9000}
+        self.assertEqual(brief.large_areas(sizes), {"tests": 9000})
+        self.assertEqual(brief.large_areas({"a": 1000, "b": 9000}), {})   # fewer than four areas: no median to go by
+        self.assertEqual(brief.large_areas({"a": 1000, "b": 1200, "c": 900, "d": 2500}), {})
 
 
 class Depths(unittest.TestCase):
@@ -332,7 +524,7 @@ class Depths(unittest.TestCase):
         self.tmp.cleanup()
 
     def config(self, data):
-        Path(self.cfg).write_text(json.dumps(data))
+        Path(self.cfg).write_text(json.dumps(data), encoding="utf-8")
 
     def test_a_machine_adds_its_own_depth(self):
         d = self.depths
@@ -349,7 +541,7 @@ class Depths(unittest.TestCase):
         self.assertEqual(d.resolve(stored), d.resolve("skim"))
         self.assertEqual(d.stored(d.resolve("deep")), "deep")
         shown = subprocess.run([sys.executable, "-I", os.path.join(PIPE, "depths.py"), "--show", "skim"],
-                               capture_output=True, text=True, env=dict(os.environ, TOPO_CONFIG=self.cfg))
+                               capture_output=True, text=True, env=dict(os.environ, TOPO_CONFIG=self.cfg), encoding="utf-8")
         self.assertEqual(json.loads(shown.stdout), stored)
         import depthcheck
         self.assertEqual(depthcheck.symbols_needed(100, {**d.resolve("standard"), "symbols": 0.4}), 30)
@@ -425,10 +617,10 @@ class Contracts(unittest.TestCase):
 
     def run_check(self, callers, target=None):
         target = target or {"repo": self.platform.root, "folder": "api"}
-        Path(self.contracts).write_text(json.dumps({"contracts": [{"name": "Platform", "target": target, "callers": callers}]}))
+        Path(self.contracts).write_text(json.dumps({"contracts": [{"name": "Platform", "target": target, "callers": callers}]}), encoding="utf-8")
         out = os.path.join(self.t, "report.json")
         r = tool("contracts.py", self.contracts, "--out", out)
-        report = json.loads(Path(out).read_text()) if os.path.exists(out) else None
+        report = json.loads(Path(out).read_text(encoding="utf-8")) if os.path.exists(out) else None
         return r, report
 
     def caller(self, **extra):
@@ -546,23 +738,269 @@ class Contracts(unittest.TestCase):
         mirrors = {key: os.path.join(private, "mirrors", key[4:] + ".git") for key in gone}
         for key, repo in (("app:platform", self.platform), ("app:shop", self.shop)):
             sh(self.t, "git", "clone", "-q", "--mirror", repo.root, mirrors[key])
-        Path(private, "acme-map", "clones.json").write_text(json.dumps(gone))          # clones this machine lacks
-        Path(private, "mirrors", "acme-map.clones.json").write_text(json.dumps(mirrors))
+        Path(private, "acme-map", "clones.json").write_text(json.dumps(gone), encoding="utf-8")          # clones this machine lacks
+        Path(private, "mirrors", "acme-map.clones.json").write_text(json.dumps(mirrors), encoding="utf-8")
         Path(self.contracts).write_text(json.dumps({"contracts": [{"name": "Platform",
-            "target": {"repo": gone["app:platform"], "folder": "api"}, "callers": [{**self.caller(), "repo": gone["app:shop"]}]}]}))
+            "target": {"repo": gone["app:platform"], "folder": "api"}, "callers": [{**self.caller(), "repo": gone["app:shop"]}]}]}), encoding="utf-8")
         self.assertEqual(tool("contracts.py", self.contracts).returncode, 2)
         out = os.path.join(self.t, "mirrored.json")
         r = tool("contracts.py", self.contracts, "--mirrors", private, "--out", out)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(mirrors["app:platform"], r.stdout)
         calls = lambda rep: rep["contracts"][0]["callers"][0]["calls"]
-        self.assertEqual(calls(json.loads(Path(out).read_text())), calls(direct))   # the same checks as from the clones
+        self.assertEqual(calls(json.loads(Path(out).read_text(encoding="utf-8"))), calls(direct))   # the same checks as from the clones
 
     def test_a_caller_without_bases_is_a_bad_contract(self):
         self.write_shop()
         r, _ = self.run_check([{"name": "Shop", "repo": self.shop.root}])
         self.assertEqual(r.returncode, 2)
         self.assertIn("bases", r.stderr)
+
+
+class UnityScenes(unittest.TestCase):
+    """unity.py: which scripts each scene, prefab and ScriptableObject asset holds, from text and binary files."""
+    COIN, PLAYER, SETTINGS, COIN_PREFAB = "1" * 32, "2" * 31 + "a", "3" * 32, "4" * 32
+
+    def test_text_and_binary_files(self):
+        sys.path.insert(0, PIPE)
+        import brief
+        import unity
+        meta = lambda g: f"fileFormatVersion: 2\nguid: {g}\nMonoImporter:\n"
+        script = lambda g: "--- !u!114 &50\nMonoBehaviour:\n  m_GameObject: {fileID: 0}\n  m_Script: {fileID: 11500000, guid: " + g + ", type: 3}\n"
+        with tempfile.TemporaryDirectory() as t:
+            files = {
+                "game/ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 6000.0.1f1\n",
+                "game/Assets/Scripts/Coin.cs": "public class Coin {}\n", "game/Assets/Scripts/Coin.cs.meta": meta(self.COIN),
+                "game/Assets/Scripts/Player.cs": "public class Player {}\n", "game/Assets/Scripts/Player.cs.meta": meta(self.PLAYER),
+                "game/Assets/Scripts/Settings.cs": "public class Settings {}\n", "game/Assets/Scripts/Settings.cs.meta": meta(self.SETTINGS),
+                "game/Assets/Prefabs/Coin.prefab.meta": meta(self.COIN_PREFAB),
+                "game/Assets/Prefabs/Coin.prefab": "%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: Coin\n"
+                    "--- !u!114 &11\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Script: {fileID: 11500000, guid: " + self.COIN + ", type: 3}\n",
+                # a text scene: a GameObject holding Player, and the coin prefab placed twice
+                "game/Assets/Scenes/Main.unity": "%YAML 1.1\n--- !u!1 &20\nGameObject:\n  m_Name: Hero\n"
+                    "--- !u!114 &21\nMonoBehaviour:\n  m_GameObject: {fileID: 20}\n  m_Script: {fileID: 11500000, guid: " + self.PLAYER + ", type: 3}\n"
+                    "--- !u!1001 &30\nPrefabInstance:\n  m_SourcePrefab: {fileID: 100100000, guid: " + self.COIN_PREFAB + ", type: 3}\n"
+                    "--- !u!1001 &31\nPrefabInstance:\n  m_SourcePrefab: {fileID: 100100000, guid: " + self.COIN_PREFAB + ", type: 3}\n",
+                # a ScriptableObject asset: a MonoBehaviour with no GameObject
+                "game/Assets/Settings.asset": "%YAML 1.1\n" + script(self.SETTINGS),
+                "game/Assets/Scripts/Unused.cs.meta": meta("5" * 32),
+            }
+            for p_, body in files.items():
+                Path(t, p_).parent.mkdir(parents=True, exist_ok=True)
+                Path(t, p_).write_text(body, encoding="utf-8")
+            # a binary-serialized scene stores GUIDs as bytes, the two hex digits of each byte swapped
+            Path(t, "game/Assets/Scenes/Level.unity").write_bytes(
+                b"\0\0\0\x16" + unity.swapped(self.PLAYER) + b"\0" * 8 + unity.swapped(self.COIN_PREFAB) + b"\0" * 4)
+            self.assertEqual(unity.projects(t), ["game/"])
+            assets = unity.read(t, "game/")["assets"]
+            main = assets["game/Assets/Scenes/Main.unity"]
+            self.assertEqual((main["format"], main["scripts"], main["prefabs"], main["objects"]),
+                             ("text", ["game/Assets/Scripts/Player.cs"], ["game/Assets/Prefabs/Coin.prefab"],
+                              {"game/Assets/Scripts/Player.cs": ["Hero"]}))
+            level = assets["game/Assets/Scenes/Level.unity"]
+            self.assertEqual((level["format"], level["scripts"], level["prefabs"]),
+                             ("binary", ["game/Assets/Scripts/Player.cs"], ["game/Assets/Prefabs/Coin.prefab"]))
+            self.assertEqual(assets["game/Assets/Settings.asset"]["scripts"], ["game/Assets/Scripts/Settings.cs"])
+            self.assertEqual(assets["game/Assets/Prefabs/Coin.prefab"]["objects"], {"game/Assets/Scripts/Coin.cs": ["Coin"]})
+            text = unity.markdown(t)
+            for line in ("# Unity project `game/` (Unity 6000.0.1f1)", "1 of these files are binary-serialized",
+                         "- `Assets/Scenes/Main.unity`: `Assets/Scripts/Player.cs` on Hero. Places `Assets/Prefabs/Coin.prefab`",
+                         "- `Assets/Scenes/Level.unity` (binary): `Assets/Scripts/Player.cs`. Refers to `Assets/Prefabs/Coin.prefab`",
+                         "## ScriptableObject assets (1)"):
+                self.assertIn(line, text)
+            self.assertNotIn("Unused", text)
+            # a brief gets only the files its area owns, and nothing outside a Unity project
+            part = brief.unity_part({"checkout": t}, {"game/Assets/Scenes/Main.unity"})
+            self.assertIn("### Scenes (1)", part)
+            self.assertNotIn("Level.unity", part)
+            self.assertEqual(brief.unity_part({"checkout": t}, {"game/Assets/Scripts/Coin.cs"}), "")
+
+    def test_many_assets_of_one_script_share_a_line(self):
+        sys.path.insert(0, PIPE)
+        import unity
+        meta = lambda g: f"fileFormatVersion: 2\nguid: {g}\nMonoImporter:\n"
+        holds = lambda g: "%YAML 1.1\n--- !u!114 &50\nMonoBehaviour:\n  m_GameObject: {fileID: 0}\n  m_Script: {fileID: 11500000, guid: " + g + ", type: 3}\n"
+        with tempfile.TemporaryDirectory() as t:
+            files = {"ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 2022.3.1f1\n",
+                     "Assets/Scripts/Settings.cs.meta": meta(self.SETTINGS), "Assets/Scripts/Coin.cs.meta": meta(self.COIN),
+                     "Assets/Data/Easy.asset": holds(self.SETTINGS), "Assets/Data/Hard.asset": holds(self.SETTINGS),
+                     "Assets/Data/Old/Legacy.asset": holds(self.SETTINGS), "Assets/Data/Odd.asset": holds(self.COIN),
+                     "Assets/Rocks/RockA.prefab": holds(self.COIN), "Assets/Rocks/RockB.prefab": holds(self.COIN),
+                     "Assets/Rocks/RockC.prefab": holds(self.COIN), "Assets/Big/Boulder.prefab": holds(self.COIN)}
+            for p_, body in files.items():
+                Path(t, p_).parent.mkdir(parents=True, exist_ok=True)
+                Path(t, p_).write_text(body, encoding="utf-8")
+            text = unity.markdown(t)
+            # three assets of one script share a line naming their common folder; one of another script keeps its own
+            self.assertIn("- 3 assets in 2 folders under `Assets/Data/` (Easy, Hard, Legacy): `Assets/Scripts/Settings.cs`", text)
+            self.assertIn("- `Assets/Data/Odd.asset`: `Assets/Scripts/Coin.cs`", text)
+            # three prefabs in one folder holding the same scripts share a line; one in another folder keeps its own
+            self.assertIn("- 3 prefabs in `Assets/Rocks/` (RockA, RockB, RockC): `Assets/Scripts/Coin.cs`", text)
+            self.assertIn("- `Assets/Big/Boulder.prefab`: `Assets/Scripts/Coin.cs`", text)
+
+    def test_a_scene_names_its_prefabs_by_folder_and_counts_scenery(self):
+        sys.path.insert(0, PIPE)
+        import unity
+        meta = lambda g: f"fileFormatVersion: 2\nguid: {g}\nMonoImporter:\n"
+        place = lambda *gs: "".join(f"--- !u!1001 &{60 + i}\nPrefabInstance:\n  m_SourcePrefab: {{fileID: 100100000, guid: {g}, type: 3}}\n"
+                                    for i, g in enumerate(gs))
+        holds = "--- !u!114 &50\nMonoBehaviour:\n  m_GameObject: {fileID: 0}\n  m_Script: {fileID: 11500000, guid: " + self.COIN + ", type: 3}\n"
+        gate1, gate2, rock1, rock2, hut = ("a" * 32, "b" * 32, "c" * 32, "d" * 32, "e" * 32)
+        with tempfile.TemporaryDirectory() as t:
+            files = {"ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 2022.3.1f1\n",
+                     "Assets/Scripts/Coin.cs.meta": meta(self.COIN),
+                     "Assets/Gates/Gate1.prefab": "%YAML 1.1\n" + holds, "Assets/Gates/Gate1.prefab.meta": meta(gate1),
+                     "Assets/Gates/Gate2.prefab": "%YAML 1.1\n" + holds, "Assets/Gates/Gate2.prefab.meta": meta(gate2),
+                     # rocks hold no script; a hut holds none either, but places a gate, which does
+                     "Assets/Nature/Rock1.prefab": "%YAML 1.1\n", "Assets/Nature/Rock1.prefab.meta": meta(rock1),
+                     "Assets/Nature/Rock2.prefab": "%YAML 1.1\n" + place(rock1), "Assets/Nature/Rock2.prefab.meta": meta(rock2),
+                     "Assets/Hut.prefab": "%YAML 1.1\n" + place(gate1), "Assets/Hut.prefab.meta": meta(hut),
+                     "Assets/Scenes/Town.unity": "%YAML 1.1\n" + place(gate1, gate2, rock1, rock2, hut)}
+            for p_, body in files.items():
+                Path(t, p_).parent.mkdir(parents=True, exist_ok=True)
+                Path(t, p_).write_text(body, encoding="utf-8")
+            text = unity.markdown(t)
+            # two scripted prefabs of one folder share their folder, one alone keeps its path, scenery is counted
+            self.assertIn("- `Assets/Scenes/Town.unity`: no scripts. Places `Assets/Hut.prefab`; Gate1, Gate2 from "
+                          "`Assets/Gates/`; 2 more prefabs with no scripts", text)
+            # a prefab with no scripts in it or in what it places isn't listed; the hut, placing a gate, is
+            self.assertIn("- `Assets/Hut.prefab`: no scripts. Places `Assets/Gates/Gate1.prefab`", text)
+            self.assertNotIn("Rock", text)
+            self.assertIn("## Prefabs (3)", text)
+
+
+class Tokens(unittest.TestCase):
+    """tokens.py: a run's token use from Claude Code transcripts."""
+
+    def test_replies_counted_once_in_the_window_and_matching_transcripts(self):
+        reply = lambda mid, ts, i, cw, cr, o: json.dumps({"type": "assistant", "timestamp": ts, "message": {
+            "id": mid, "usage": {"input_tokens": i, "cache_creation_input_tokens": cw, "cache_read_input_tokens": cr,
+                                 "output_tokens": o}}})
+        with tempfile.TemporaryDirectory() as t:
+            agents = Path(t, "session", "subagents")
+            agents.mkdir(parents=True)
+            Path(agents, "agent-a.jsonl").write_text("\n".join([
+                json.dumps({"type": "user", "message": {"content": "read ~/topo-maps/game/briefs/core.md"}}),
+                reply("m1", "2026-12-05T10:00:00Z", 10, 100, 1000, 5),
+                reply("m1", "2026-12-05T10:00:00Z", 10, 100, 1000, 5),      # one reply over two lines
+                reply("m2", "2026-12-05T10:30:00Z", 0, 0, 2000, 20),
+                reply("m3", "2026-12-05T12:00:00Z", 0, 0, 9000, 90),        # after the window
+                "not json"]), encoding="utf-8")
+            Path(agents, "agent-b.jsonl").write_text(reply("m9", "2026-12-05T10:10:00Z", 1, 1, 1, 1), encoding="utf-8")
+            sys.path.insert(0, PIPE)
+            import tokens
+            files = tokens.transcripts([os.path.join(t, "session")])
+            self.assertEqual(len(files), 2)
+            c = tokens.count(files, match="topo-maps/game", until="2026-12-05T11")
+            self.assertEqual((c["total"], c["cache_read"], c["output"], c["transcripts"], c["replies"]),
+                             (3135, 3000, 25, 1, 2))
+            # the command line writes the field into gallery.json, saying it covers only the agents
+            gallery = Path(t, "gallery.json")
+            gallery.write_text(json.dumps({"name": "Game"}), encoding="utf-8")
+            r = subprocess.run([sys.executable, "-I", os.path.join(PIPE, "tokens.py"), os.path.join(t, "session"),
+                                "--match", "topo-maps/game", "--scope", "agents", "--gallery", str(gallery)],
+                               capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(gallery.read_text(encoding="utf-8"))["tokens"],
+                             {"total": 12225, "cache_read": 12000, "output": 115, "scope": "agents"})
+            r = subprocess.run([sys.executable, "-I", os.path.join(PIPE, "tokens.py"), t, "--match", "nothing"],
+                               capture_output=True, text=True, encoding="utf-8")
+            self.assertNotEqual(r.returncode, 0)
+
+
+class Skim(unittest.TestCase):
+    """skim.py on TypeScript: doc comments, documented exports and relative imports, into a slice that
+    validates against the files and builds."""
+
+    def test_a_skimmed_typescript_folder_validates_and_builds(self):
+        with tempfile.TemporaryDirectory() as t:
+            files = {
+                "web/src/index.ts": "/** The shop's web client: carts, checkout and the API it calls. */\n\n"
+                                    "export { Cart } from './cart/index.js'\nexport * from \"./api\"\n",
+                "web/src/api.ts": "/*! (c) Example. MIT license */\n/* eslint-disable no-console */\n"
+                                  "/**\n * @file Talks to the shop's REST API.\n *\n * Every call goes through request().\n */\n"
+                                  "import { log } from './log'\nimport express from 'express'   // a package: no edge\n\n"
+                                  "/** Sends a request and parses the JSON it returns. */\n"
+                                  "export async function request<T>(path: string, init?: RequestInit): Promise<T> {\n"
+                                  "  return (await fetch(path, init)).json()\n}\n\n"
+                                  "/**\n * Lists the orders of a customer.\n * @param id the customer\n */\n"
+                                  "export const listOrders = async (id: string) => request(`/orders?c=${id}`)\n\n"
+                                  "export function undocumented() {}\n/** Private by convention. */\nexport function _hidden() {}\n",
+                "web/src/log.ts": "/** Writes a line to the console. */\nexport function log(msg: string) { console.log(msg) }\n",
+                "web/src/cart/index.ts": "// Carts: what a shopper is about to buy.\n\nexport { Cart } from './cart'\n",
+                "web/src/cart/cart.ts": "import { request } from '../api.js'\n\n/** A shopper's cart, kept on the server. */\n"
+                                        "@sealed\nexport class Cart extends Base<{ id: string }> {\n  add() { return request('/cart') }\n}\n",
+                "web/src/cart/cart.test.ts": "/** Tests. */\nexport function testCart() {}\n",
+                "web/src/types.d.ts": "/** Declarations. */\nexport declare function declared(): void\n",
+            }
+            for rel, text in files.items():
+                Path(t, "app", rel).parent.mkdir(parents=True, exist_ok=True)
+                Path(t, "app", rel).write_text(text, encoding="utf-8")
+            sys.path.insert(0, PIPE)
+            import skim
+            nodes, edges = skim.skim(os.path.join(t, "app"), ["web/src"], prefix="", parent="app:web", id_prefix="web")
+            by = {n["id"]: n for n in nodes}
+            self.assertEqual(sorted(i for i in by if i.startswith("f:")), [
+                "f:web/src/api.ts", "f:web/src/api.ts#listOrders", "f:web/src/api.ts#request",
+                "f:web/src/cart/cart.ts", "f:web/src/cart/cart.ts#Cart", "f:web/src/cart/index.ts",
+                "f:web/src/index.ts", "f:web/src/log.ts", "f:web/src/log.ts#log"])   # no tests, declarations,
+            # undocumented or _ exports
+            # the module doc: past a license and a tool directive, its @file text; a comment right on a
+            # declaration documents that, not the module
+            self.assertEqual(by["f:web/src/api.ts"]["summary"], "Talks to the shop's REST API.")
+            self.assertEqual(by["f:web/src/log.ts"]["summary"], "log.ts (no doc comment).")
+            self.assertEqual(by["f:web/src/log.ts#log"]["summary"], "Writes a line to the console.")
+            self.assertEqual(by["f:web/src/api.ts#request"]["signature"],
+                             "async function request<T>(path: string, init?: RequestInit): Promise<T>")
+            self.assertEqual(by["f:web/src/api.ts#listOrders"]["summary"], "Lists the orders of a customer.")
+            self.assertEqual(by["f:web/src/cart/cart.ts#Cart"]["paths"], ["web/src/cart/cart.ts:5"])
+            self.assertEqual(by["f:web/src/cart/cart.ts#Cart"]["signature"], "class Cart extends Base<{ id: string }>")
+            # a folder's doc comes from its index file
+            self.assertEqual(by["web.web-src-cart"]["summary"], "Carts: what a shopper is about to buy.")
+            self.assertEqual(sorted((e["from"][2:], e["to"][2:], e["evidence"]) for e in edges), [
+                ("web/src/api.ts", "web/src/log.ts", "web/src/api.ts:8"),
+                ("web/src/cart/cart.ts", "web/src/api.ts", "web/src/cart/cart.ts:1"),   # '../api.js' is api.ts
+                ("web/src/cart/index.ts", "web/src/cart/cart.ts", "web/src/cart/index.ts:3"),
+                ("web/src/index.ts", "web/src/api.ts", "web/src/index.ts:4"),
+                ("web/src/index.ts", "web/src/cart/index.ts", "web/src/index.ts:3")])
+            # the slice validates against the files it cites, and the map builds
+            m = os.path.join(t, "map")
+            os.makedirs(os.path.join(m, "parts"))
+            Path(m, "topo.config.json").write_text(json.dumps({"title": "Web", "regions": [{"id": "app:web", "rect": [0, 0, 100, 100]}]}), encoding="utf-8")
+            Path(m, "skeleton.json").write_text(json.dumps({"nodes": [{"id": "app:web", "name": "Web", "kind": "app", "summary": "The web client."}]}), encoding="utf-8")
+            r = tool("skim.py", os.path.join(t, "app"), "web/src", "--parent", "app:web", "--id-prefix", "web",
+                     "--out", os.path.join(m, "parts", "web.json"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = tool("validate.py", m, "--repo", os.path.join(t, "app"))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = tool("build.py", m, "--out", os.path.join(t, "index.html"))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(os.path.getsize(os.path.join(t, "index.html")) > 0)
+
+
+class Analysis(unittest.TestCase):
+    def test_the_engine_and_people_calling_in_are_not_coupling(self):
+        node = lambda i, p, k, n=None: {"id": i, "parent": p, "kind": k, "name": n or i, "summary": "x"}
+        edge = lambda a, b, k="calls": {"from": a, "to": b, "kind": k}
+        data = {"meta": {"title": "Game"}, "flows": [], "nodes": [
+            node("app:g", None, "app", "Game"), node("g.loop", "app:g", "group", "Loop"), node("g.ui", "app:g", "group", "UI"),
+            node("f:a.cs", "g.loop", "module"), node("f:b.cs", "g.ui", "module"), node("ext", None, "group"),
+            node("ext.hosting", "ext", "group", "Engine"), node("ext.people", "ext", "group", "People"),
+            node("ext.data", "ext", "group", "Data"), node("x:unity", "ext.hosting", "external", "Unity"),
+            node("x:player", "ext.people", "external", "Player"), node("x:db", "ext.data", "external", "DB")],
+            "edges": [edge("x:unity", "f:a.cs"), edge("x:unity", "f:b.cs"), edge("x:player", "f:b.cs"), edge("f:a.cs", "x:unity"),
+                      edge("f:a.cs", "f:b.cs"), edge("f:b.cs", "f:a.cs"), edge("f:a.cs", "x:db", "writes")]}
+        with tempfile.TemporaryDirectory() as t:
+            Path(t, "topo-data.json").write_text(json.dumps(data), encoding="utf-8")
+            r = tool("analyze.py", t)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            text = Path(t, "ANALYSIS.md").read_text(encoding="utf-8")
+            coupling = text.split("Coupling between subsystems")[1].split("## 5.")[0]
+        self.assertNotIn("\n| Engine |", coupling)          # Unity calling Update is not a dependency of the engine on the game
+        self.assertNotIn("\n| People |", coupling)
+        self.assertIn("| Loop | Engine | 1 |", coupling)   # the game calling the engine still counts, and is no longer two-way
+        self.assertIn("| Loop | Data | 1 |", coupling)
+        self.assertIn("Left out: 2 calls into the code from Engine, 1 call into the code from People", coupling)
 
 
 class Abbrev(unittest.TestCase):
@@ -580,9 +1018,9 @@ class Abbrev(unittest.TestCase):
 
     def set_abbrev(self, file, value):
         p = Path(self.m, file)
-        d = json.loads(p.read_text())
+        d = json.loads(p.read_text(encoding="utf-8"))
         d["nodes"][0]["abbrev"] = value
-        p.write_text(json.dumps(d))
+        p.write_text(json.dumps(d), encoding="utf-8")
 
     def test_good_and_bad(self):
         part = os.path.join("parts", sorted(os.listdir(os.path.join(self.m, "parts")))[0])
@@ -600,13 +1038,13 @@ class Abbrev(unittest.TestCase):
 
     def test_decisions(self):
         cfg = Path(self.m, "topo.config.json")
-        base = json.loads(cfg.read_text())
-        node = json.loads(Path(self.m, "skeleton.json").read_text())["nodes"][0]["id"]
-        cfg.write_text(json.dumps({**base, "decisions": [{"title": "Keep one gateway", "node": node, "status": "agreed"}]}))
+        base = json.loads(cfg.read_text(encoding="utf-8"))
+        node = json.loads(Path(self.m, "skeleton.json").read_text(encoding="utf-8"))["nodes"][0]["id"]
+        cfg.write_text(json.dumps({**base, "decisions": [{"title": "Keep one gateway", "node": node, "status": "agreed"}]}), encoding="utf-8")
         r = tool("validate.py", self.m)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for bad in ([{"detail": "no title"}], [{"title": "Unknown box", "node": "nowhere.at.all"}], {"title": "not a list"}):
-            cfg.write_text(json.dumps({**base, "decisions": bad}))
+            cfg.write_text(json.dumps({**base, "decisions": bad}), encoding="utf-8")
             r = tool("validate.py", self.m)
             self.assertNotEqual(r.returncode, 0, f"{bad!r} passed")
             self.assertIn("decisions", r.stdout)
@@ -662,7 +1100,7 @@ class Features(unittest.TestCase):
         os.makedirs(self.m)
         self.co = os.path.join(self.m, "checkout")
         os.makedirs(os.path.join(self.co, "shop"))
-        Path(self.co, "shop", "cart.py").write_text("def add_line(): ...\n\ndef save_for_later(cart): ...\n")
+        Path(self.co, "shop", "cart.py").write_text("def add_line(): ...\n\ndef save_for_later(cart): ...\n", encoding="utf-8")
         nodes = [
             {"id": "app:shop", "kind": "app", "name": "Shop"},
             {"id": "shop.cart", "parent": "app:shop", "kind": "group", "name": "Cart", "summary": "s"},
@@ -673,7 +1111,7 @@ class Features(unittest.TestCase):
             {"id": "f:shop/docs.md", "parent": "app:shop", "kind": "doc", "name": "Loyalty", "summary": "s", "source": "docs"}]
         flows = [{"id": "flow.add", "name": "Add a line", "steps": [{"node": "ep:shop POST /cart"}, {"node": "f:shop/cart.py#add_line"}]}]
         self.data = {"meta": {"title": "Shop"}, "nodes": nodes, "edges": [], "flows": flows}
-        Path(self.m, "topo-data.json").write_text(json.dumps(self.data))
+        Path(self.m, "topo-data.json").write_text(json.dumps(self.data), encoding="utf-8")
         self.doc = {"features": [
             {"id": "feat.cart", "name": "Cart", "summary": "Shoppers build a cart."},
             {"id": "feat.cart.lines", "parent": "feat.cart", "name": "Cart lines", "summary": "Add lines.",
@@ -691,7 +1129,7 @@ class Features(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_check(self, doc):
-        Path(self.m, "features.json").write_text(json.dumps(doc))
+        Path(self.m, "features.json").write_text(json.dumps(doc), encoding="utf-8")
         return tool("features.py", "check", self.m)
 
     def test_a_good_tree_and_what_it_derives(self):
@@ -699,7 +1137,7 @@ class Features(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("endpoints claimed by a feature: 1/1", r.stdout)
         self.assertIn("1 matched, 1 not found, 1 to check by hand, 1 out of scope", r.stdout)
-        saved = json.loads(Path(self.m, "features.json").read_text())
+        saved = json.loads(Path(self.m, "features.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["reference"]["items"][1]["found"], ["checkout/shop/cart.py:3"])
         self.assertNotIn("found", saved["reference"]["items"][2])
         sys.path.insert(0, PIPE)
@@ -742,7 +1180,7 @@ class Features(unittest.TestCase):
 
     def test_brief_lists_the_map_and_the_reference(self):
         ref = Path(self.tmp.name, "roadmap.md")
-        ref.write_text("# Roadmap\n- Saved carts\n- [ ] Wishlists\n1. Gift cards\n")
+        ref.write_text("# Roadmap\n- Saved carts\n- [ ] Wishlists\n1. Gift cards\n", encoding="utf-8")
         r = tool("features.py", "brief", self.m, "--reference", str(ref))
         self.assertEqual(r.returncode, 0, r.stderr)
         for want in ("- Saved carts", "- Wishlists", "- Gift cards", "ep:shop POST /cart", "flow.add: Add a line",

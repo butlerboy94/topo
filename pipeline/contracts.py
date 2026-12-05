@@ -332,7 +332,7 @@ def caller_calls(caller, commit, skip=()):
             dirs[:] = sorted(x for x in dirs if x not in routes.SKIP_DIRS)
             for f in sorted(files):
                 full = os.path.join(d, f)
-                rel = os.path.relpath(full, tmp)
+                rel = os.path.relpath(full, tmp).replace(os.sep, "/")
                 if not f.endswith(CODE) or any(rel == s or rel.startswith(s + "/") for s in skip):
                     continue
                 if not caller.get("tests") and routes.is_test("/" + rel):
@@ -515,6 +515,8 @@ def through_mirrors(contracts, private):
 
 
 def main():
+    # its report marks checks with ✓ and ✗: a Windows pipe's default encoding (cp1252) can't write them
+    sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(usage=__doc__)
     ap.add_argument("contracts")
     ap.add_argument("--out")
@@ -522,7 +524,7 @@ def main():
     ap.add_argument("--mirrors", metavar="PRIVATE", help="read each repository from the drift watch's mirror in PRIVATE/mirrors")
     a = ap.parse_args()
     try:
-        contracts = json.load(open(os.path.expanduser(a.contracts)))
+        contracts = json.load(open(os.path.expanduser(a.contracts), encoding="utf-8"))
         if a.mirrors:
             contracts = through_mirrors(contracts, os.path.expanduser(a.mirrors))
         report = check(contracts, strict=a.strict)
@@ -533,7 +535,7 @@ def main():
         print(f"contracts: a contract or caller lacks the key {exc}", file=sys.stderr)
         sys.exit(2)
     if a.out:
-        json.dump(report, open(a.out, "w"), indent=1)
+        json.dump(report, open(a.out, "w", encoding="utf-8"), indent=1)
     n, k = report["failures"], report["known"]
     known = f" ({k} known failure(s), reported above)" if k else ""
     print(f"\n{'all contracts hold' if not n else f'{n} contract check(s) failed'}{known}")

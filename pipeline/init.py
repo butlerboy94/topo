@@ -15,6 +15,7 @@ folder (default ~/topo-maps/<name>, outside this repository) gets:
                     folder mapping agents read and `validate.py --repo` checks against
   ORIENT.md         per repository: languages, the largest folders, manifests, entry points and docs,
                     and how many mapping agents its size suggests
+  unity.md          in a Unity project, which scripts each scene, prefab and ScriptableObject asset holds
 
 Only committed files are mapped, and nothing in a clone is changed: a clone with uncommitted changes
 gets a warning. It stops if DIR already holds a map (refresh that one with the refresh skill).
@@ -51,11 +52,19 @@ MANIFESTS = re.compile(r"^(package\.json|pnpm-workspace\.yaml|turbo\.json|nx\.js
 ENTRIES = re.compile(r"^(main|app|server|index|manage|wsgi|asgi|cli|__main__|Program|Main|Application)\.(py|js|ts|go|rs|cs|java|kt|rb)$")
 DOCS = re.compile(r"^(README|ARCHITECTURE|DESIGN|CONTRIBUTING|OVERVIEW)[\w.-]*$", re.I)
 VENDORED = {"node_modules", "vendor", "third_party", "third-party", "dist", "build", "external"}
+# Unity keeps third-party code in these folders directly under Assets/ (a "Plugins" folder elsewhere is a project's own)
+UNITY_VENDORED = {"Standard Assets", "Plugins"}
+
+
+def vendored(parts):
+    """Whether a folder, given as its path parts, holds vendored code."""
+    return bool(set(parts) & VENDORED) or any(a == "Assets" and b in UNITY_VENDORED for a, b in zip(parts, parts[1:]))
+
 HUES = [262, 189, 38, 140, 330, 20, 100, 290, 60, 170]
 
 
 def git(repo, *args):
-    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=True, encoding="utf-8").stdout.strip()
 
 
 def slug(text):
@@ -113,7 +122,7 @@ def survey(root):
         for f in fs:
             files += 1
             lang = LANGS.get(f.rsplit(".", 1)[-1].lower()) if "." in f else None
-            is_code = bool(lang) and lang not in NOT_CODE and not (set(parts) & VENDORED)
+            is_code = bool(lang) and lang not in NOT_CODE and not vendored(parts)
             if lang:
                 langs[lang] += 1
             code += is_code
@@ -122,9 +131,9 @@ def survey(root):
             if len(parts) >= 2:
                 sub["/".join(parts[:2]) + "/"] += is_code
             path = "/".join(parts + [f])
-            if len(parts) <= 3 and MANIFESTS.match(f) and not (set(parts) & VENDORED):
+            if len(parts) <= 3 and MANIFESTS.match(f) and not vendored(parts):
                 manifests.append(path)
-            if len(parts) <= 3 and ENTRIES.match(f) and not (set(parts) & VENDORED):
+            if len(parts) <= 3 and ENTRIES.match(f) and not vendored(parts):
                 entries.append(path)
             if len(parts) <= 1 and DOCS.match(f):
                 docs.append(path)
@@ -155,7 +164,8 @@ def orient(repos, surveys, total, level, defs=0):
            f"about {kind[1]} public definitions" if kind[0] == "public_definitions" else "about 100 to 300 boxes")
     L = [f"# Orientation\n",
          f"Read this before drawing the skeleton. Counts are committed files in `checkout/`; code files leave out "
-         f"CSS and folders that look vendored ({', '.join(sorted(VENDORED))}).\n",
+         f"CSS and folders that look vendored ({', '.join(sorted(VENDORED))}, and Unity's "
+         f"{' and '.join(f'Assets/{x}' for x in sorted(UNITY_VENDORED))}).\n",
          f"**Depth:** {level['name']}: {level['about']} ({depths.floors(level)}; init.py --depth sets it, "
          f"`python3 -I pipeline/depths.py` lists the depths, and the depth check holds the map to it).\n",
          f"**Size:** {total:,} code files in all, {defs:,} public definitions outside tests. **Suggested mapping "
@@ -220,7 +230,7 @@ def main():
     specs = []
     for spec in a.repos:
         if is_url(spec):
-            base = re.sub(r"\.git/?$", "", spec.rstrip("/")).rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+            base = re.split(r"[/\\:]", re.sub(r"\.git/?$", "", spec.rstrip("/\\")))[-1]   # a file:// URL on Windows has backslashes
             specs.append((spec, None, base))
             continue
         path = os.path.abspath(os.path.expanduser(spec))
@@ -229,6 +239,7 @@ def main():
             git(top, "rev-parse", "HEAD")
         except (subprocess.CalledProcessError, FileNotFoundError, NotADirectoryError):
             sys.exit(f"init: {spec} is not a git repository with at least one commit")
+        top = os.path.normpath(top)   # git gives C:/... on Windows
         specs.append((spec, top, os.path.basename(top)))
     name = slug(a.name or specs[0][2])
     out = os.path.abspath(os.path.expanduser(a.out or os.path.join("~", "topo-maps", name)))
@@ -248,7 +259,7 @@ def main():
             top = os.path.join(out, "clones", key[4:])
             if not os.path.isdir(top):
                 print(f"  cloning {spec} (shallow) -> {top}")
-                r = subprocess.run(["git", "clone", "--quiet", "--depth", "1", spec, top], capture_output=True, text=True)
+                r = subprocess.run(["git", "clone", "--quiet", "--depth", "1", spec, top], capture_output=True, text=True, encoding="utf-8")
                 if r.returncode:
                     sys.exit(f"init: could not clone {spec}: {r.stderr.strip()}")
         commit = git(top, "rev-parse", "HEAD")
@@ -273,7 +284,7 @@ def main():
         for r in repos:
             r["prefix"] = r["key"][4:] + "/"
 
-    json.dump(clones, open(os.path.join(out, "clones.json"), "w"), indent=1)
+    json.dump(clones, open(os.path.join(out, "clones.json"), "w", encoding="utf-8"), indent=1)
     month = datetime.date.today().strftime("%B %Y")
     import depths
     try:
@@ -292,18 +303,18 @@ def main():
         "area_names": {},
         "depth": depths.stored(level),
     }
-    json.dump(config, open(os.path.join(out, "topo.config.json"), "w"), indent=1, ensure_ascii=False)
+    json.dump(config, open(os.path.join(out, "topo.config.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
 
     checkout = os.path.join(out, "checkout")
     r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "checkout.py"), out, "--out", checkout],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8")
     if r.returncode:
         os.remove(os.path.join(out, "topo.config.json"))
         sys.exit(f"init: checkout failed: {r.stderr.strip() or r.stdout.strip()}")
 
     surveys = [survey(os.path.join(checkout, r.get("prefix", "").rstrip("/"))) for r in repos]
     config["regions"] = layout(repos, surveys)
-    json.dump(config, open(os.path.join(out, "topo.config.json"), "w"), indent=1, ensure_ascii=False)
+    json.dump(config, open(os.path.join(out, "topo.config.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     nodes = []
     for r, s in zip(repos, surveys):
         summary = first_sentence(os.path.join(checkout, r.get("prefix", "").rstrip("/")))
@@ -314,12 +325,20 @@ def main():
         nodes.append(node)
     nodes.append({"id": "ext", "parent": None, "name": "Outside services and people", "kind": "group",
                   "summary": "The databases, queues, providers, hosting and people the applications depend on."})
-    json.dump({"nodes": nodes}, open(os.path.join(out, "skeleton.json"), "w"), indent=1, ensure_ascii=False)
+    json.dump({"nodes": nodes}, open(os.path.join(out, "skeleton.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     os.makedirs(os.path.join(out, "parts"), exist_ok=True)
     total = sum(s["code"] for s in surveys)
     import depthcheck   # imported here: it reads this module's VENDORED
     defs = sum(len(v) for v in depthcheck.public_defs(checkout).values())
-    open(os.path.join(out, "ORIENT.md"), "w").write(orient(repos, surveys, total, level, defs))
+    text = orient(repos, surveys, total, level, defs)
+    import unity
+    scenes = unity.markdown(checkout)
+    if scenes:   # a Unity project: what runs is decided by its scenes and prefabs, which aren't code
+        open(os.path.join(out, "unity.md"), "w", encoding="utf-8").write(scenes)
+        text += ("## Unity\n\n`unity.md` lists which scripts each scene, prefab and ScriptableObject asset holds; "
+                 "brief.py gives each agent the part for its files. Unity calls methods such as `Update` by name: "
+                 "draw them as calls from the engine's outside box.\n")
+    open(os.path.join(out, "ORIENT.md"), "w", encoding="utf-8").write(text)
 
     for r, s in zip(repos, surveys):
         print(f"  {r['key']:24} {r['commit'][:12]}  {s['code']:,} code files" + (f"  {r['url'][8:]}" if r["url"] else ""))
